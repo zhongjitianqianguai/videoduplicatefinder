@@ -74,6 +74,62 @@ public class ExitCodeTests {
 	}
 
 	[Fact]
+	public async Task TestPair_MissingFiles_ReturnsOne() {
+		string first = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.mp4");
+		string second = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.mp4");
+		int exit = await Invoke($"test-pair --file-a \"{first}\" --file-b \"{second}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task DatabaseImport_MissingInputFile_ReturnsOne() {
+		string missing = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.json");
+		int exit = await Invoke($"db import --input \"{missing}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task DatabaseSubset_MissingResultsFile_ReturnsOne() {
+		string missing = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
+		string output = Path.Combine(Path.GetTempPath(), $"vdf-subset-{Guid.NewGuid():N}");
+		int exit = await Invoke($"db subset --results \"{missing}\" --output-db \"{output}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task Package_MissingInputFile_ReturnsOne() {
+		string missing = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.json");
+		string output = Path.Combine(Path.GetTempPath(), $"vdf-package-{Guid.NewGuid():N}.zip");
+		int exit = await Invoke($"package --input \"{missing}\" --output \"{output}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task ResolveFalsePositives_MissingInputFile_ReturnsOne() {
+		string missing = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
+		string output = Path.Combine(Path.GetTempPath(), $"vdf-filtered-{Guid.NewGuid():N}.zip");
+		int exit = await Invoke($"resolve-false-positives --input \"{missing}\" --output \"{output}\" --group {Guid.NewGuid()}");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task ResolveFalsePositives_MissingGroupsFile_ReturnsOne() {
+		string missingInput = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
+		string missingGroups = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.json");
+		string output = Path.Combine(Path.GetTempPath(), $"vdf-filtered-{Guid.NewGuid():N}.zip");
+		int exit = await Invoke($"resolve-false-positives --input \"{missingInput}\" --output \"{output}\" --groups-file \"{missingGroups}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task ResolveFalsePositives_NoGroups_ReturnsOne() {
+		string missing = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
+		string output = Path.Combine(Path.GetTempPath(), $"vdf-filtered-{Guid.NewGuid():N}.zip");
+		int exit = await Invoke($"resolve-false-positives --input \"{missing}\" --output \"{output}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
 	public async Task ResolveFalsePositivePairs_MissingInputFile_ReturnsOne() {
 		string missingInput = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
 		string missingPairs = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.json");
@@ -90,6 +146,9 @@ public class ExitCodeTests {
 		root.Subcommands.Add(MarkCommand.Build());
 		root.Subcommands.Add(DatabaseCommand.Build());
 		root.Subcommands.Add(ResultsCommand.Build());
+		root.Subcommands.Add(TestPairCommand.Build());
+		root.Subcommands.Add(PackageCommand.Build());
+		root.Subcommands.Add(ResolveFalsePositivesCommand.Build());
 		root.Subcommands.Add(ResolveFalsePositivePairsCommand.Build());
 		return root.Parse(commandLine).InvokeAsync();
 	}

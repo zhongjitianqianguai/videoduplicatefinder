@@ -41,7 +41,7 @@ In **Settings → Partial Clip Detection**, check **Enable Partial Clip Detectio
 > **Upgrading from 3.x:** your scan database is migrated automatically on first load. Cached image hashes are recomputed on the next scan (image processing moved from ImageSharp to FFmpeg); video hashes are unaffected. Downgrading back to 3.x after the migration is not recommended. The last 3.x build remains available on the [3.0.x release](https://github.com/0x90d/videoduplicatefinder/releases/tag/3.0.x).
 
 Available packages per platform:
-- `GUI-<platform>` — desktop application
+- `GUI-<platform>` — desktop application, including the matching CLI used for incremental refinement
 - `CLI-<platform>` — command-line tool
 - `Web-<platform>` — self-contained web server
 
@@ -131,6 +131,67 @@ vdf-cli scan-and-compare \
   --exclude /mnt/movies/extras \
   --format json \
   --output results.json
+```
+
+#### Inspect results exported by the GUI
+```bash
+# Fast package summary; thumbnails stay inside the ZIP and are not extracted
+vdf-cli results --input /path/to/gui-results.zip
+
+# Also verify that every original media path is accessible on this computer
+vdf-cli results --input /path/to/gui-results.zip --check-paths
+
+# Convert the GUI package to the CLI JSON format
+vdf-cli results --input /path/to/gui-results.zip --format json --output results.json
+
+# List candidate groups, starting with the lowest reported similarity
+vdf-cli results --input /path/to/gui-results.zip --list-groups --limit 20
+
+# Inspect one group and extract its thumbnails plus manifest.json
+vdf-cli results --input /path/to/gui-results.zip --group GROUP_GUID \
+  --extract-thumbnails /path/to/empty/output-directory
+
+# Open the same package directly in the desktop GUI without copying it
+VDF.GUI --results /path/to/gui-results.zip
+```
+
+#### Diagnose one pair
+```bash
+# Show every duration, sampling, brightness and structural-confirmation gate
+vdf-cli test-pair --file-a /path/to/a.mp4 --file-b /path/to/b.mp4 --percent 95
+```
+
+#### Move a scan database between computers
+```bash
+# Import a database JSON export into an isolated database folder
+vdf-cli db import --input /path/to/database.json --db /path/to/database-folder
+
+# Optionally keep only entries already present in a GUI results package. This is
+# sufficient when a stricter comparison rule can only remove existing matches.
+vdf-cli db subset --db /path/to/database-folder --results /path/to/gui-results.zip \
+  --output-db /path/to/subset-database-folder
+
+# Re-run only duplicate comparison using the imported fingerprints
+vdf-cli compare --db /path/to/database-folder --percent 95 --include-images \
+  --format json --output corrected-results.json
+
+# Build a GUI-compatible package; missing paths and resulting singleton groups
+# are omitted. The GUI can regenerate thumbnails from the original media files.
+vdf-cli package --input corrected-results.json --output corrected-results.zip \
+  --existing-only
+
+# Remove reviewed false-positive groups while retaining the original thumbnail pack.
+# Repeat --group for every confirmed group. Optionally persist them as not-a-match
+# entries beside an isolated database.
+vdf-cli resolve-false-positives --input results.zip --output filtered-results.zip \
+  --group GROUP_GUID --group ANOTHER_GROUP_GUID \
+  --blacklist-db /path/to/database-folder
+
+# Pair-level false-positive decisions preserve real subpairs inside mixed groups.
+# BlacklistedPairs.json uses {"version":1,"pairs":[["path-a","path-b"], ...]}.
+vdf-cli resolve-false-positive-pairs --input results.zip --output pair-filtered-results.zip \
+  --pairs-file /path/to/BlacklistedPairs.json \
+  --blacklist-db /path/to/database-folder
 ```
 
 #### Common options
@@ -330,6 +391,8 @@ Video Duplicate Finder is licensed under AGPLv3
 - [AcoustID.NET by wo80](https://github.com/wo80/AcoustID.NET) — the audio fingerprinting pipeline (Chromaprint-style chroma extraction, FIR smoothing, and fingerprint encoding) used for partial clip detection is derived from this library, licensed under LGPL 2.1
 
 # Building
+
+When assembling a desktop distribution manually, publish both `VDF.GUI` and `VDF.CLI` for the same platform and copy the CLI publish output into the GUI directory. Incremental video refinement launches `vdf-cli.exe` on Windows and `vdf-cli` on Linux/macOS. The release workflow bundles this component automatically.
 - .NET 10.x
 - Visual Studio 2022 or later is recommended
 

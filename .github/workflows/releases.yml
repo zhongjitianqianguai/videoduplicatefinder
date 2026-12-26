@@ -2,24 +2,17 @@ name: Build releases
 
 
 on: [push]
-    
-jobs:
-  cleanup:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Delete old release assets
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Delete all existing assets from the 4.0.x release so they get replaced with fresh
-          # builds. '|| true' covers the very first run, before the release exists.
-          gh release view 4.0.x --json assets --jq '.assets[].name' 2>/dev/null | while read -r asset; do
-            gh release delete-asset 4.0.x "$asset" --yes
-          done || true
 
+permissions:
+  contents: read
+
+# A later push must not replace assets while another run is publishing them.
+concurrency:
+  group: vdf-release-4.0.x
+  cancel-in-progress: false
+
+jobs:
   build:
-    needs: cleanup
 
     strategy:
       matrix:
@@ -56,10 +49,6 @@ jobs:
       uses: actions/setup-dotnet@v5
       with:
         dotnet-version: '10.0.x'
-    - name: Declare some variables
-      id: vars
-      shell: bash
-      run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
     - name: Build
       shell: bash
       run: |
@@ -70,6 +59,9 @@ jobs:
           dotnet publish ./VDF.CLI/VDF.CLI.csproj -c Release -v q -p:PublishAot=true -r "${{ matrix.target }}" -o "outputCLI"
           # Build Web (JIT, self-contained — Blazor Server is not supported under Native AOT)
           dotnet publish ./VDF.Web/VDF.Web.csproj -c Release -v q --self-contained -r "${{ matrix.target }}" -o "outputWeb"
+          # Incremental refinement launches the matching CLI from the GUI directory.
+          cp -a outputCLI/. outputGUI/
+          if [[ "${{ matrix.target }}" != win-x64 ]]; then chmod +x outputGUI/vdf-cli; fi
           # Pack files
           if [ "${{ matrix.target }}" == "win-x64" ]; then
             7z a -tzip "GUI-${{ matrix.target }}.zip" "./outputGUI/*"
@@ -112,19 +104,94 @@ jobs:
           # Clean up
           rm -rf "outputGUI" "outputCLI" "outputWeb" "Video Duplicate Finder.app"
           
-    - name: Publish
+    - name: Retain completed platform packages
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-${{ matrix.target }}
+        path: |
+          GUI-*
+          CLI-*
+          Web-*
+        if-no-files-found: error
+        compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: release-*
+        merge-multiple: true
+        path: dist
+    - name: Verify complete candidate set
+      shell: bash
+      run: |
+        set -euo pipefail
+        for target in win-x64 linux-x64 linux-arm64 osx-x64 osx-arm64; do
+          extension=tar.gz
+          if [[ "$target" == win-x64 ]]; then extension=zip; fi
+          for app in GUI CLI Web; do test -s "dist/$app-$target.$extension"; done
+        done
+        sha256sum dist/* > candidate-sha256.txt
+    - name: Preserve previous release for rollback
+      id: previous
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        previous=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.tag_name == "4.0.x") | .id')
+        if [[ -n "$previous" ]]; then
+          gh release view 4.0.x --json body,assets > previous-release.json
+          count=$(jq '[.assets[] | select(.name | test("^(GUI|CLI|Web)-"))] | length' previous-release.json)
+          if [[ "$count" -gt 0 ]]; then
+            gh release download 4.0.x --dir rollback --pattern 'GUI-*' --pattern 'CLI-*' --pattern 'Web-*'
+            sha256sum rollback/* > rollback-sha256.txt
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+    - name: Retain candidate hashes and rollback material
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-evidence-${{ github.run_id }}
+        path: |
+          candidate-sha256.txt
+          previous-release.json
+          rollback-sha256.txt
+          rollback/
+        if-no-files-found: error
+        compression-level: 0
+    - name: Publish completed candidate
+      id: publish
       uses: softprops/action-gh-release@v3
       with:
           tag_name: 4.0.x
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           files: |
-            GUI-*
-            CLI-*
-            Web-*
+            dist/GUI-*
+            dist/CLI-*
+            dist/Web-*
           body: |
             Note: These are daily builds. Attachments are automatically created and replaced on every new commit. Regardless of what the message above says. If you experience upgrade issues you may need to delete your 'ScannedFiles.db' file in VDF folder.
             4.0 highlights: .NET 10, Avalonia 12, ImageSharp removed (all image processing now via FFmpeg), faster duplicate comparison. Your scan database is migrated automatically on first load; cached image hashes are recomputed on the next scan (videos are unaffected). Downgrading to 3.0.x after that migration is not recommended.
-            Last build based on ${{ steps.vars.outputs.sha_short }}
+            Last build based on ${{ github.sha }}
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Restore previous assets after a failed upload
+      if: failure() && steps.publish.outcome == 'failure' && steps.previous.outputs.exists == 'true'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha256sum --check rollback-sha256.txt
+        gh release upload 4.0.x rollback/* --clobber
+        jq -r '.body' previous-release.json > previous-notes.txt
+        gh release edit 4.0.x --notes-file previous-notes.txt
 
 

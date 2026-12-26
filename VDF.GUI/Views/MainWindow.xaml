@@ -1999,6 +1999,9 @@
                                                     BorderBrush="{actipro:ThemeResource Container1BorderBrush}"
                                                     BorderThickness="1" CornerRadius="6" Padding="12">
                                                 <StackPanel Spacing="8">
+                                                    <CheckBox Content="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.StartOnLogin]}"
+                                                              IsChecked="{Binding StartOnLogin, Mode=TwoWay}" IsThreeState="False"
+                                                              ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.StartOnLoginTooltip]}" />
                                                     <CheckBox Content="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.EnableScheduledScan]}"
                                                               IsChecked="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=EnableScheduledScan}" />
                                                     <StackPanel Orientation="Horizontal" Spacing="8">

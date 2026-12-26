@@ -29,10 +29,31 @@ using Avalonia.Threading;
 using ReactiveUI;
 using VDF.Core.Utils;
 using VDF.GUI.Data;
+using VDF.GUI.Utils;
 using VDF.GUI.Views;
 
 namespace VDF.GUI.ViewModels {
 	public partial class MainWindowVM : ReactiveObject {
+		public bool StartOnLogin {
+			get {
+				try { return StartupRegistration.IsEnabled(); }
+				catch (Exception ex) {
+					Logger.Instance.Info($"Could not read login startup state: {ex.Message}");
+					return false;
+				}
+			}
+			set {
+				if (value == StartOnLogin) return;
+				try { StartupRegistration.SetEnabled(value); }
+				catch (Exception ex) {
+					Logger.Instance.Info($"Could not change login startup state: {ex.Message}");
+					Dispatcher.UIThread.Post(async () => await MessageBoxService.Show(
+						string.Format(App.Lang["Message.StartOnLoginFailed"], ex.Message)));
+				}
+				this.RaisePropertyChanged();
+			}
+		}
+
 #pragma warning disable CA1822 // Mark members as static => It's used by Avalonia binding
 		public IEnumerable<Core.FFTools.FFHardwareAccelerationMode> HardwareAccelerationModes =>
 #pragma warning restore CA1822 // Mark members as static

@@ -15,6 +15,7 @@
 //
 
 using System.CommandLine;
+using VDF.CLI.Output;
 using VDF.Core;
 using VDF.Core.Utils;
 
@@ -25,6 +26,8 @@ namespace VDF.CLI.Commands {
 			cmd.Subcommands.Add(BuildClean());
 			cmd.Subcommands.Add(BuildClear());
 			cmd.Subcommands.Add(BuildExport());
+			cmd.Subcommands.Add(BuildImport());
+			cmd.Subcommands.Add(BuildSubset());
 			return cmd;
 		}
 
@@ -141,6 +144,128 @@ namespace VDF.CLI.Commands {
 					Console.Error.WriteLine("Export failed.");
 					return 1;
 				}
+			});
+
+			return cmd;
+		}
+
+		static Command BuildImport() {
+			var cmd = new Command("import",
+				"Import a JSON database export, replacing the database in the selected folder.");
+
+			var inputOpt = new Option<FileInfo>("--input", "-i") {
+				Description = "Path to the exported database JSON file.",
+				Required = true,
+			};
+			cmd.Options.Add(inputOpt);
+			cmd.Options.Add(SharedOptions.Database);
+
+			cmd.SetAction(async (parseResult, ct) => {
+				var input = parseResult.GetValue(inputOpt)!;
+				if (!input.Exists) {
+					Console.Error.WriteLine($"Input database export not found: {input.FullName}");
+					return 1;
+				}
+
+				var db = parseResult.GetValue(SharedOptions.Database);
+				if (db != null)
+					Directory.CreateDirectory(db);
+				DatabaseUtils.CustomDatabaseFolder = db;
+				DatabaseUtils.InvalidateDatabaseFolder();
+
+				Console.Error.WriteLine($"Importing database from {input.FullName}...");
+				var options = new System.Text.Json.JsonSerializerOptions {
+					IncludeFields = true,
+				};
+				bool imported = await Task.Run(
+					() => ScanEngine.ImportDataBaseFromJson(input.FullName, options), ct);
+				if (!imported) {
+					Console.Error.WriteLine("Import failed.");
+					return 1;
+				}
+
+				await Task.Run(ScanEngine.SaveDatabase, ct);
+				Console.Error.WriteLine($"Imported {DatabaseUtils.Database.Count:N0} entries successfully.");
+				return 0;
+			});
+
+			return cmd;
+		}
+
+		static Command BuildSubset() {
+			var cmd = new Command("subset",
+				"Create a smaller database containing only paths present in a GUI results package.");
+
+			var resultsOpt = new Option<FileInfo>("--results") {
+				Description = "Path to a GUI-exported scan-results ZIP package.",
+				Required = true,
+			};
+			var outputDbOpt = new Option<DirectoryInfo>("--output-db") {
+				Description = "Empty destination folder for the subset database.",
+				Required = true,
+			};
+			cmd.Options.Add(resultsOpt);
+			cmd.Options.Add(outputDbOpt);
+			cmd.Options.Add(SharedOptions.Database);
+
+			cmd.SetAction(async (parseResult, ct) => {
+				var results = parseResult.GetValue(resultsOpt)!;
+				if (!results.Exists) {
+					Console.Error.WriteLine($"Results package not found: {results.FullName}");
+					return 1;
+				}
+
+				var outputDb = parseResult.GetValue(outputDbOpt)!;
+				string outputPath = Path.GetFullPath(outputDb.FullName);
+				string outputFile = Path.Combine(outputPath, "ScannedFiles.db");
+				if (File.Exists(outputFile) || outputDb.Exists && outputDb.EnumerateFileSystemInfos().Any()) {
+					Console.Error.WriteLine($"Output database folder must be empty: {outputPath}");
+					return 1;
+				}
+
+				var sourceDb = parseResult.GetValue(SharedOptions.Database);
+				if (sourceDb != null) {
+					string sourcePath = Path.GetFullPath(sourceDb);
+					if (string.Equals(sourcePath, outputPath, StringComparison.OrdinalIgnoreCase)) {
+						Console.Error.WriteLine("Source and output database folders must be different.");
+						return 1;
+					}
+					DatabaseUtils.CustomDatabaseFolder = sourcePath;
+				}
+				else
+					DatabaseUtils.CustomDatabaseFolder = null;
+				DatabaseUtils.InvalidateDatabaseFolder();
+
+				ScanResultsPackage package;
+				try {
+					package = await ScanResultsPackageReader.ReadAsync(results, ct);
+				}
+				catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException) {
+					Console.Error.WriteLine($"Error reading scan-results package: {ex.Message}");
+					return 1;
+				}
+
+				if (!await ScanEngine.LoadDatabase()) {
+					Console.Error.WriteLine("Source database could not be loaded.");
+					return 1;
+				}
+
+				var resultPaths = package.Items
+					.Select(item => item.Path)
+					.ToHashSet(CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+				int sourceCount = DatabaseUtils.Database.Count;
+				DatabaseUtils.Database.RemoveWhere(entry => !resultPaths.Contains(entry.Path));
+				int subsetCount = DatabaseUtils.Database.Count;
+
+				Directory.CreateDirectory(outputPath);
+				DatabaseUtils.CustomDatabaseFolder = outputPath;
+				DatabaseUtils.InvalidateDatabaseFolder();
+				await Task.Run(ScanEngine.SaveDatabase, ct);
+
+				Console.Error.WriteLine($"Subset database written: {subsetCount:N0} of {sourceCount:N0} source entries.");
+				Console.Error.WriteLine($"Result paths not found in source database: {resultPaths.Count - subsetCount:N0}.");
+				Console.Error.WriteLine($"Output database: {outputFile}");
+				return 0;
 			});
 
 			return cmd;
