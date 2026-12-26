@@ -35,7 +35,9 @@ namespace VDF.Core {
 			Folder = fileInfo.Directory?.FullName ?? string.Empty;
 			var extension = fileInfo.Extension;
 			IsImage = FileUtils.ImageExtensions.Any(x => extension.EndsWith(x, StringComparison.OrdinalIgnoreCase));			
-			DateCreated = fileInfo.CreationTimeUtc;
+			DateTime fileCreationTimeUtc = fileInfo.CreationTimeUtc;
+			FileCreationTimeUtc = fileCreationTimeUtc;
+			DateCreated = fileCreationTimeUtc;
 			DateModified = fileInfo.LastWriteTimeUtc;
 			FileSize = fileInfo.Length;
 			// Attributes are already populated on enumerated FileInfos, so stamping the
@@ -80,20 +82,23 @@ namespace VDF.Core {
 		/// </summary>
 		[MemoryPackOrder(9)]
 		public uint[]? AudioFingerprint;
+		/// <summary>The filesystem creation time, kept separate from DateCreated's display/capture date.</summary>
+		[MemoryPackOrder(10)]
+		public DateTime? FileCreationTimeUtc;
 
 		[MemoryPackIgnore]
 		internal bool invalid = true;
 
 		// Transient compare-phase snapshot, built by ScanEngine.ScanForDuplicates and
 		// cleared when the phase ends. compareGray holds the gray-byte arrays aligned
-		// with the scan's thumbnail position order, comparePHash the first-position
-		// pHash, and compareIndex the entry's position in the scan list. The per-pair
+		// with the scan's thumbnail position order, comparePHashes holds the hashes for
+		// those positions, and compareIndex is the entry's position in the scan list. The per-pair
 		// hot path reads these instead of probing Dictionary<double,...> with computed
 		// keys and hashing the full path string for every candidate pair.
 		[MemoryPackIgnore]
 		internal byte[]?[]? compareGray;
 		[MemoryPackIgnore]
-		internal ulong? comparePHash;
+		internal ulong?[]? comparePHashes;
 		[MemoryPackIgnore]
 		internal int compareIndex;
 

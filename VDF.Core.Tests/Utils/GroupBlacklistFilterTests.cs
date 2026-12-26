@@ -58,15 +58,14 @@ public class GroupBlacklistFilterTests {
 	}
 
 	[Fact]
-	public void RemainingPathsAreSubset_GroupIsBlacklisted() {
-		// Original blacklisted group was {a,b,c}. After deletion only {a,b} remain
-		// in the current scan; the remaining group should still be filtered out.
+	public void RemainingPathsAreSubset_GroupIsNotBlacklisted() {
+		// A legacy whole-group entry must not hide a real duplicate sub-pair.
 		var items = new[] { Item(G1, "a"), Item(G1, "b") };
 		var blacklist = new List<HashSet<string>> { new() { "a", "b", "c" } };
 
 		var result = GroupBlacklistFilter.ComputeBlacklistedGroupIds(items, blacklist);
 
-		Assert.Contains(G1, result);
+		Assert.Empty(result);
 	}
 
 	[Fact]
@@ -83,11 +82,11 @@ public class GroupBlacklistFilterTests {
 	}
 
 	[Fact]
-	public void MultipleBlacklistEntries_AnyCoveringEntryFilters() {
+	public void MultipleBlacklistEntries_OnlyExactEntryFilters() {
 		var items = new[] { Item(G1, "x"), Item(G1, "y") };
 		var blacklist = new List<HashSet<string>> {
 			new() { "a", "b", "c" },
-			new() { "x", "y", "z" }
+			new() { "x", "y" }
 		};
 
 		var result = GroupBlacklistFilter.ComputeBlacklistedGroupIds(items, blacklist);

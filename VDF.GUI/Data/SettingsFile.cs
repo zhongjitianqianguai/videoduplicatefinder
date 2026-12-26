@@ -206,6 +206,12 @@ namespace VDF.GUI.Data {
 			get => _IncludeImages;
 			set => this.RaiseAndSetIfChanged(ref _IncludeImages, value);
 		}
+		bool _ExcludeGeneratedFrames = true;
+		[JsonPropertyName("ExcludeGeneratedFrames")]
+		public bool ExcludeGeneratedFrames {
+			get => _ExcludeGeneratedFrames;
+			set => this.RaiseAndSetIfChanged(ref _ExcludeGeneratedFrames, value);
+		}
 		bool _GeneratePreviewThumbnails = true;
 		[JsonPropertyName("GeneratePreviewThumbnails")]
 		public bool GeneratePreviewThumbnails {
@@ -330,7 +336,7 @@ namespace VDF.GUI.Data {
 			get => _MaxSamplingDurationSeconds;
 			set => this.RaiseAndSetIfChanged(ref _MaxSamplingDurationSeconds, value);
 		}
-		int _Thumbnails = 1;
+		int _Thumbnails = 5;
 		[JsonPropertyName("Thumbnails")]
 		public int Thumbnails {
 			get => _Thumbnails;
@@ -520,7 +526,7 @@ namespace VDF.GUI.Data {
 			set => this.RaiseAndSetIfChanged(ref _PartialClipVisualThresholdPercent, value);
 		}
 
-		List<string> _QualityCriteriaOrder = ["Duration", "Resolution", "FPS", "Bitrate", "Audio Bitrate", "Size"];
+		List<string> _QualityCriteriaOrder = ["Original source", "Duration", "Resolution", "FPS", "Bitrate", "Audio Bitrate", "Size"];
 		[JsonPropertyName("QualityCriteriaOrder")]
 		public List<string> QualityCriteriaOrder {
 			get => _QualityCriteriaOrder;

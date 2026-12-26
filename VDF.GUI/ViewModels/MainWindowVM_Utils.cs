@@ -22,6 +22,7 @@ namespace VDF.GUI.ViewModels {
 	public partial class MainWindowVM : ReactiveObject {
 
 		internal static readonly Dictionary<string, QualityRanker.Criterion<DuplicateItemVM>> QualityCriteriaMap = new() {
+			["Original source"] = new("Original source", d => d.ItemInfo.IsLikelyAiUpscale ? 0 : 1, videoOnly: false),
 			["Duration"] = new("Duration", d => d.ItemInfo.Duration, videoOnly: true),
 			["Resolution"] = new("Resolution", d => d.ItemInfo.FrameSizeInt, videoOnly: false),
 			["FPS"] = new("FPS", d => d.ItemInfo.Fps, videoOnly: true),
@@ -35,8 +36,15 @@ namespace VDF.GUI.ViewModels {
 		// take effect as a final tiebreaker for users with pre-existing settings,
 		// without overwriting their explicit ordering.
 		static IEnumerable<QualityRanker.Criterion<DuplicateItemVM>> ResolveCriteria(IEnumerable<string> names) {
+			var configured = names.ToList();
 			var seen = new HashSet<string>();
-			foreach (var name in names)
+			// Existing settings predate AI-upscale detection. Give the new safety signal
+			// first priority until the user explicitly places it in the order dialog.
+			if (!configured.Contains("Original source")) {
+				seen.Add("Original source");
+				yield return QualityCriteriaMap["Original source"];
+			}
+			foreach (var name in configured)
 				if (QualityCriteriaMap.TryGetValue(name, out var c) && seen.Add(name))
 					yield return c;
 			foreach (var kv in QualityCriteriaMap)

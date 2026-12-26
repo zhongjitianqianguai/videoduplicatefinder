@@ -39,6 +39,7 @@ namespace VDF.GUI.Data {
 	/// </summary>
 	[JsonSourceGenerationOptions(IncludeFields = true)]
 	[JsonSerializable(typeof(ScanResultsEnvelope))]
+	[JsonSerializable(typeof(ImportedScanResultsEnvelope))]
 	[JsonSerializable(typeof(List<DuplicateItemVM>))]
 	[JsonSerializable(typeof(Dictionary<string, ValueTuple<long, int>>), TypeInfoPropertyName = "ThumbPackIndex")]
 	internal partial class GuiJsonFieldsContext : JsonSerializerContext { }

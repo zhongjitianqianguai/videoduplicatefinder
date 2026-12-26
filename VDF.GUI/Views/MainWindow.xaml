@@ -126,6 +126,25 @@
                                 </MenuItem>
                                 <MenuItem
                                     Command="{Binding StartScanCommand}"
+                                    CommandParameter="IncrementalScan"
+                                    IsVisible="{Binding !IsScanning}"
+                                    ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Tooltip.IncrementalScan]}">
+                                    <MenuItem.Header>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Viewbox Width="20" Height="20">
+                                                <Canvas Width="24" Height="24">
+                                                    <Path Data="M11,5H13V11H19V13H13V19H11V13H5V11H11V5Z" Fill="DodgerBlue" />
+                                                </Canvas>
+                                            </Viewbox>
+                                            <TextBlock
+                                                Margin="5,0,0,0"
+                                                VerticalAlignment="Center"
+                                                Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Command.IncrementalScan]}" />
+                                        </StackPanel>
+                                    </MenuItem.Header>
+                                </MenuItem>
+                                <MenuItem
+                                    Command="{Binding StartScanCommand}"
                                     CommandParameter="CompareOnly"
                                     IsEnabled="{Binding IsReadyToCompare}"
                                     IsVisible="{Binding !IsScanning}"
@@ -316,7 +335,7 @@
                                             Text="{Binding Source={x:Static local:App.Lang}, Path=[Dialog.OpenFolder]}" />
                                     </MenuItem.Header>
                                 </MenuItem>
-                                <MenuItem IsVisible="{Binding !!Duplicates.Count}">
+								<MenuItem IsVisible="{Binding !!Duplicates.Count}">
                                     <MenuItem.Header>
                                         <StackPanel Orientation="Horizontal">
                                             <Path
@@ -370,7 +389,7 @@
                                         </MenuItem.Header>
                                     </MenuItem>
                                 </MenuItem>
-                                <MenuItem IsVisible="{Binding !!Duplicates.Count}">
+								<MenuItem>
                                     <MenuItem.Header>
                                         <StackPanel Orientation="Horizontal">
                                             <Path
@@ -529,7 +548,7 @@
                                         </MenuItem>
                                     </MenuItem>
                                     <MenuItem Header="|" />
-                                    <CheckBox Margin="5,0,0,0" IsChecked="{Binding IsFilterEnabled}">
+                                    <CheckBox Margin="5,0,0,0" IsChecked="{Binding IsFilterEnabled}" AutomationProperties.AutomationId="ResultFilterToggle">
                                         <StackPanel Orientation="Horizontal">
                                             <Viewbox
                                                 Width="16"
@@ -568,7 +587,7 @@
                                         <TextBox
                                             MinWidth="150"
                                             Margin="5,0,0,0"
-                                            Text="{Binding FilterByPath}"
+                                            Text="{Binding FilterByPath}" AutomationProperties.AutomationId="ResultPathFilter"
                                             ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Filter.PathNote]}" />
                                         <TextBlock
                                             Margin="5,0,0,0"
@@ -642,9 +661,11 @@
                                 </Grid>
                                 <Grid Grid.Row="1">
                                     <DataGrid
-                                        Name="dataGridGrouping"
+                                        Name="dataGridGrouping" AutomationProperties.AutomationId="ResultGrid"
                                         CanUserResizeColumns="True"
+                                        LoadingRow="OnLoadingRow"
                                         LoadingRowGroup="OnLoadingRowGroup"
+                                        UnloadingRow="OnUnloadingRow"
                                         >
                                         <!-- KeyBindings are applied programmatically by KeyboardShortcutManager -->
                                         <DataGrid.Columns>
@@ -669,7 +690,7 @@
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
-                                            <DataGridTemplateColumn Header="Thumbnail" Tag="Thumbnail" IsVisible="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=ShowThumbnailColumn}">
+                                            <DataGridTemplateColumn Header="Thumbnail" Tag="Thumbnail" MaxWidth="600" IsVisible="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=ShowThumbnailColumn}">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate x:DataType="vm:DuplicateItemVM">
                                                         <Grid>
@@ -693,6 +714,7 @@
                                                             <Image
                                                                 Name="ThumbnailImage"
                                                                 Source="{Binding Thumbnail}"
+                                                                MaxHeight="192"
                                                                 Stretch="Uniform"
                                                                 StretchDirection="DownOnly"
                                                                 HorizontalAlignment="Left"
@@ -707,6 +729,7 @@
                                             </DataGridTemplateColumn>
                                             <DataGridTemplateColumn
                                                 Width="1*"
+                                                MinWidth="120"
                                                 Header="Path"
                                                 Tag="Path"
                                                 IsVisible="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=ShowPathColumn}">
@@ -715,6 +738,9 @@
                                                         <TextBlock
                                                             Margin="10,0,0,0"
                                                             Text="{Binding ItemInfo.Path, TargetNullValue=''}"
+                                                            MaxLines="4"
+                                                            TextTrimming="CharacterEllipsis"
+                                                            ToolTip.Tip="{Binding ItemInfo.Path}"
                                                             TextWrapping="Wrap" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
@@ -948,6 +974,44 @@
                                                                 Foreground="{Binding ItemInfo.Similarity, Converter={StaticResource SimilarityToBadgeForegroundConverter}}"
                                                                 Text="{Binding ItemInfo.Similarity, Converter={StaticResource SimilarityToFormattedConverter}}" />
                                                         </Border>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTemplateColumn
+                                                Width="135"
+                                                Header="{Binding Source={x:Static local:App.Lang}, Path=[DuplicateList.Header.DeepReview]}">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate x:DataType="vm:DuplicateItemVM">
+                                                        <TextBlock
+                                                            Margin="4,2"
+                                                            HorizontalAlignment="Center"
+                                                            VerticalAlignment="Center"
+                                                            FontSize="11"
+                                                            FontWeight="SemiBold"
+                                                            Foreground="{Binding DeepReviewForeground}"
+                                                            IsVisible="{Binding HasDeepReviewResult}"
+                                                            Text="{Binding DeepReviewDisplay}"
+                                                            TextWrapping="Wrap"
+                                                            ToolTip.Tip="{Binding DeepReviewToolTip}" />
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTemplateColumn
+                                                Width="105"
+                                                Header="{Binding Source={x:Static local:App.Lang}, Path=[DuplicateList.Header.AiUpscale]}">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate x:DataType="vm:DuplicateItemVM">
+                                                        <TextBlock
+                                                            Margin="4,2"
+                                                            HorizontalAlignment="Center"
+                                                            VerticalAlignment="Center"
+                                                            FontSize="11"
+                                                            FontWeight="SemiBold"
+                                                            Foreground="{Binding AiUpscaleForeground}"
+                                                            IsVisible="{Binding HasAiUpscaleResult}"
+                                                            Text="{Binding AiUpscaleDisplay}"
+                                                            TextWrapping="Wrap"
+                                                            ToolTip.Tip="{Binding AiUpscaleToolTip}" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
@@ -1195,9 +1259,33 @@
                                             </TextBlock>
                                         </StackPanel>
                                     </Border>
+                                    <Grid RowDefinitions="Auto,*" IsVisible="{Binding ShowingIndexedRestore}" Background="{actipro:ThemeResource Container1BackgroundBrush}">
+                                        <TextBlock Grid.Row="0" Margin="8,4" TextWrapping="Wrap"
+                                            Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.ResultPreview.Caption]}" />
+                                        <DataGrid Grid.Row="1" x:Name="resultPreviewGrid" AutomationProperties.AutomationId="ResultPreviewGrid"
+                                            ItemsSource="{Binding PreviewRows}" IsReadOnly="True" AutoGenerateColumns="False"
+                                            CanUserResizeColumns="True" CanUserSortColumns="False">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn x:DataType="Settings:ResultPreviewRow" Width="*" Binding="{Binding Path}"
+                                                    Header="{Binding Source={x:Static local:App.Lang}, Path=[DuplicateList.Header.Path]}" />
+                                                <DataGridTextColumn x:DataType="Settings:ResultPreviewRow" Width="Auto" Binding="{Binding SizeDisplay}"
+                                                    Header="{Binding Source={x:Static local:App.Lang}, Path=[DuplicateList.Header.Size]}" />
+                                                <DataGridTextColumn x:DataType="Settings:ResultPreviewRow" Width="Auto" Binding="{Binding SimilarityDisplay}"
+                                                    Header="{Binding Source={x:Static local:App.Lang}, Path=[DuplicateList.Header.Similarity]}" />
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                    </Grid>
                                 </Grid>
                             </Grid>
                             <WrapPanel Grid.Row="2" Margin="0,2,0,0">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"
+                                    IsVisible="{Binding ResultWorkActive}" Margin="0,0,8,0">
+                                    <TextBlock VerticalAlignment="Center" MaxWidth="330" TextTrimming="CharacterEllipsis"
+                                        Text="{Binding ResultWorkText}" />
+                                    <Button x:Name="CancelResultWorkButton" AutomationProperties.AutomationId="CancelResultWork"
+                                        Click="CancelResultWork_Click" Padding="6,1"
+                                        Content="{Binding Source={x:Static local:App.Lang}, Path=[Dialog.Cancel]}" />
+                                </StackPanel>
                                 <!-- Statistics -->
                                 <StackPanel Orientation="Horizontal"
                                     IsVisible="{Binding !!Duplicates.Count}" VerticalAlignment="Center"
@@ -1267,8 +1355,13 @@
                             <Grid
                                 x:Name="BusyIndicator"
                                 Grid.RowSpan="3"
-                                IsVisible="{Binding IsBusy}"
                                 Opacity="0.8">
+                                <Grid.IsVisible>
+                                    <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                        <Binding Path="IsBusy" />
+                                        <Binding Path="!ShowingIndexedRestore" />
+                                    </MultiBinding>
+                                </Grid.IsVisible>
                                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                                     <ProgressBar
                                         Height="10"
@@ -1349,8 +1442,7 @@
                                     </MenuItem.Header>
                                 </MenuItem>
                             </Menu>
-                            <TabControl Grid.Row="1" TabStripPlacement="Left"
-                                      IsEnabled="{Binding !IsScanning}">
+                            <TabControl Grid.Row="1" TabStripPlacement="Left">
                                 <TabControl.Styles>
                                     <Style Selector="TabItem">
                                         <Setter Property="MinWidth" Value="160" />
@@ -1360,7 +1452,7 @@
                                 </TabControl.Styles>
 
                                 <!-- ═══════════════ SCANNING ═══════════════ -->
-                                <TabItem>
+                                <TabItem IsEnabled="{Binding !IsScanning}">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.Scanning]}" />
@@ -1440,6 +1532,9 @@
                                                                   IsChecked="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=IncludeSubDirectories}" IsThreeState="False" />
                                                         <CheckBox Content="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.IncludeImages]}"
                                                                   IsChecked="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=IncludeImages}" IsThreeState="False" />
+                                                        <CheckBox Content="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.ExcludeGeneratedFrames]}"
+                                                                  IsChecked="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=ExcludeGeneratedFrames}" IsThreeState="False"
+                                                                  ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.ExcludeGeneratedFramesTooltip]}" />
                                                         <CheckBox Content="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.UsePHashing]}"
                                                                   IsChecked="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=UsePHash}" IsThreeState="False"
                                                                   ToolTip.Tip="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.UsePHashingTooltip]}" />
@@ -1577,7 +1672,7 @@
                                             <TextBlock Opacity="0.6" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,0"
                                                        Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.SearchDirectoriesHint]}" />
                                         </StackPanel>
-                                        <Grid Grid.Row="1" Grid.Column="0" RowDefinitions="Auto,*,Auto">
+                                        <Grid Grid.Row="1" Grid.Column="0" RowDefinitions="Auto,*,Auto" IsEnabled="{Binding !IsScanning}">
                                             <Menu Grid.Row="0" MinHeight="30">
                                                 <MenuItem Command="{Binding AddIncludesToListCommand}">
                                                     <MenuItem.Header>
@@ -1663,7 +1758,7 @@
                                                         </StackPanel>
                                                     </MenuItem.Header>
                                                 </MenuItem>
-                                                <MenuItem Command="{Binding RemoveBlacklistFromListCommand}" CommandParameter="{Binding ElementName=ListboxBlacklist}">
+                                                <MenuItem IsEnabled="{Binding !IsScanning}" Command="{Binding RemoveBlacklistFromListCommand}" CommandParameter="{Binding ElementName=ListboxBlacklist}">
                                                     <MenuItem.Header>
                                                         <StackPanel Orientation="Horizontal">
                                                             <Viewbox Width="16" Height="16">
@@ -1676,7 +1771,7 @@
                                                         </StackPanel>
                                                     </MenuItem.Header>
                                                 </MenuItem>
-                                                <MenuItem Command="{Binding ClearBlacklistListCommand}">
+                                                <MenuItem IsEnabled="{Binding !IsScanning}" Command="{Binding ClearBlacklistListCommand}">
                                                     <MenuItem.Header>
                                                         <StackPanel Orientation="Horizontal">
                                                             <Viewbox Width="16" Height="16">
@@ -1702,7 +1797,7 @@
                                 </TabItem>
 
                                 <!-- ═══════════════ FILES ═══════════════ -->
-                                <TabItem>
+                                <TabItem IsEnabled="{Binding !IsScanning}">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.Files]}" />
@@ -1827,7 +1922,7 @@
                                 </TabItem>
 
                                 <!-- ═══════════════ PROCESSING ═══════════════ -->
-                                <TabItem>
+                                <TabItem IsEnabled="{Binding !IsScanning}">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.Processing]}" />
@@ -1893,7 +1988,7 @@
                                 </TabItem>
 
                                 <!-- ═══════════════ SCHEDULE ═══════════════ -->
-                                <TabItem>
+                                <TabItem IsEnabled="{Binding !IsScanning}">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.ScanScheduler]}" />
@@ -1925,7 +2020,7 @@
                                 </TabItem>
 
                                 <!-- ═══════════════ APPEARANCE ═══════════════ -->
-                                <TabItem>
+                                <TabItem IsEnabled="{Binding !IsScanning}">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.Appearance]}" />
@@ -1997,7 +2092,7 @@
                                 </TabItem>
 
                                 <!-- ═══════════════ SHORTCUTS ═══════════════ -->
-                                <TabItem x:Name="TabItemSettingsKeyboardShortcuts">
+                                <TabItem IsEnabled="{Binding !IsScanning}" x:Name="TabItemSettingsKeyboardShortcuts">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.KeyboardShortcuts]}" />
@@ -2037,7 +2132,7 @@
                                 </TabItem>
 
                                 <!-- ═══════════════ TEST ═══════════════ -->
-                                <TabItem x:Name="TabItemSettingsTest">
+                                <TabItem IsEnabled="{Binding !IsScanning}" x:Name="TabItemSettingsTest">
                                     <TabItem.Header>
                                         <TextBlock VerticalAlignment="Center" FontSize="12"
                                                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Settings.Test]}" />

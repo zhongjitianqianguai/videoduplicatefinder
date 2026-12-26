@@ -34,8 +34,32 @@ using VDF.Core.ViewModels;
 
 namespace VDF.Core {
 	public sealed partial class ScanEngine {
+		// Publish a new cache with each change. Workers never enumerate the UI collection
+		// or mutate the startup blacklist while a scan is in flight.
+		internal sealed class LiveExclusions(string[] rules) {
+			readonly ConcurrentDictionary<string, bool> folders = new(PathComparer.ForCurrentPlatform);
+			public bool Matches(string folder) => folders.GetOrAdd(folder, static (path, patterns) =>
+				patterns.Any(pattern => IsBlackListed(path, pattern)), rules);
+			public bool MatchesFile(string path) => Matches(Path.GetDirectoryName(path) ?? string.Empty);
+		}
+
+		internal volatile LiveExclusions? LiveBlacklist;
+		bool NewlyExcluded(string folder) => LiveBlacklist?.Matches(folder) == true;
+
+		internal void PruneExcludedResults(bool highlight = true) {
+			var exclusions = LiveBlacklist;
+			if (exclusions == null || Duplicates.RemoveWhere(item => exclusions.MatchesFile(item.Path)) == 0)
+				return;
+			var singletons = Duplicates.GroupBy(item => item.GroupId)
+				.Where(group => group.Count() == 1).Select(group => group.Key).ToHashSet();
+			Duplicates.RemoveWhere(item => singletons.Contains(item.GroupId));
+			if (highlight) HighlightBestMatches();
+		}
+
 		public HashSet<DuplicateItem> Duplicates { get; set; } = new HashSet<DuplicateItem>();
 		public Settings Settings { get; set; } = new Settings();
+		/// <summary>Unordered media pairs explicitly excluded from duplicate matching.</summary>
+		public HashSet<PathPair> PairBlacklist { get; set; } = new();
 		public event EventHandler<ScanProgressChangedEventArgs>? Progress;
 		public event EventHandler? BuildingHashesDone;
 		public event EventHandler? ScanDone;
@@ -44,6 +68,8 @@ namespace VDF.Core {
 		public event Action<int, int>? ThumbnailProgress;
 		public event EventHandler? FilesEnumerated;
 		public event EventHandler? DatabaseCleaned;
+		/// <summary>The error which stopped the most recent scan, or null for a user-requested abort.</summary>
+		public Exception? LastScanError { get; private set; }
 
 		/// <summary>Encoded placeholder image (PNG/JPEG bytes) shown when thumbnail extraction fails.</summary>
 		public byte[]? NoThumbnailImage;
@@ -53,6 +79,64 @@ namespace VDF.Core {
 		readonly List<float> positionList = new();
 
 		bool isScanning;
+		bool incrementalScanActive;
+		readonly HashSet<string> lastIncrementalPaths = new(
+			CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+		readonly HashSet<string> lastRemovedPaths = new(
+			CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+		readonly HashSet<string> deferredRemovedPaths = new(PathComparer.ForCurrentPlatform);
+		readonly List<string> deferredChangedPaths = new();
+		readonly HashSet<string> unchangedInvalidMedia = new(PathComparer.ForCurrentPlatform);
+		bool hasProbeRetry;
+		internal readonly record struct FileIdentity(long FileSize, DateTime FileCreationTimeUtc, DateTime DateModified);
+
+		internal static FileIdentity GetFileIdentity(FileEntry entry) => new(
+			entry.FileSize,
+			entry.FileCreationTimeUtc ?? entry.DateCreated,
+			entry.DateModified);
+
+		internal static bool HasSameFileIdentity(FileIdentity identity, FileEntry enumeratedEntry) =>
+			enumeratedEntry.FileCreationTimeUtc.HasValue &&
+			identity.FileSize == enumeratedEntry.FileSize &&
+			identity.FileCreationTimeUtc == enumeratedEntry.FileCreationTimeUtc.Value &&
+			identity.DateModified == enumeratedEntry.DateModified;
+
+		internal static bool TryPreserveExistingFileEntry(FileEntry existingEntry, FileEntry enumeratedEntry) {
+			if (!HasSameFileIdentity(GetFileIdentity(existingEntry), enumeratedEntry))
+				return false;
+
+			// Legacy rows have no independent filesystem stamp. Promote them only after
+			// size, modification time, and the legacy creation-date fallback all match.
+			// A mismatched legacy EXIF date remains ambiguous and is rehashed once.
+			if (!existingEntry.FileCreationTimeUtc.HasValue) {
+				existingEntry.FileCreationTimeUtc = enumeratedEntry.FileCreationTimeUtc;
+				DatabaseUtils.MarkDirty();
+			}
+			return true;
+		}
+
+		/// <summary>
+		/// Paths which were added to the database or whose file identity changed during
+		/// the most recent incremental scan. The set is retained after completion so
+		/// consumers can merge the scan results into their curated result list.
+		/// </summary>
+		public IReadOnlySet<string> LastIncrementalPaths => lastIncrementalPaths;
+
+		/// <summary>
+		/// Paths that were present in the database but were missing from a successfully
+		/// enumerated include root during the most recent incremental scan. Only paths
+		/// which no longer exist on disk are reported, so ignored files are not mistaken
+		/// for deletions. The set remains available while <see cref="ScanDone"/> handlers
+		/// merge the scan result.
+		/// </summary>
+		public IReadOnlySet<string> LastRemovedPaths => lastRemovedPaths;
+		/// <summary>Whether a prior incremental scan still needs to be resumed and committed.</summary>
+		public bool HasPendingIncrementalScan =>
+			IncrementalScanStateStore.Exists(Settings.CustomDatabaseFolder);
+		internal bool HasIncrementalVideoWork => incrementalScanActive && (hasProbeRetry || lastIncrementalPaths.Any(path =>
+			FileUtils.IsVideoExtension(Path.GetExtension(path)) &&
+			DatabaseUtils.Database.TryGetValue(new FileEntry { Path = path }, out var entry) &&
+			!InvalidEntry(entry, out _, out _)));
 		int scanProgressMaxValue;
 		readonly Stopwatch SearchTimer = new();
 		public Stopwatch ElapsedTimer = new();
@@ -68,8 +152,9 @@ namespace VDF.Core {
 		// candidate it's compared against (thousands of lines from a handful of files).
 		readonly ConcurrentDictionary<string, byte> missingPHashFiles = new(
 			CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-		DateTime lastCheckpointTime = DateTime.MinValue;
+		long lastCheckpointTime = Stopwatch.GetTimestamp();
 		readonly object checkpointLock = new();
+		HashSet<string>? enumeratedForGather;
 
 		string T(string key, params object[] args) =>
 			LanguageService.Instance.Get(Settings.LanguageCode, key, args);
@@ -79,7 +164,7 @@ namespace VDF.Core {
 			scanProgressMaxValue = count;
 			processedFiles = 0;
 			lastProgressUpdate = DateTime.MinValue;
-			lastCheckpointTime = DateTime.UtcNow;
+			Volatile.Write(ref lastCheckpointTime, Stopwatch.GetTimestamp());
 		}
 		void ResetExcludedLogging() {
 			excludedReasonCounts.Clear();
@@ -107,57 +192,55 @@ namespace VDF.Core {
 				Logger.Instance.Info(T("Log.ExcludedFilesSummaryItem", reason.Key, reason.Value, suppressionText));
 			}
 		}
-		void IncrementProgress(string path) {
-			processedFiles++;
-			var pushUpdate = processedFiles == scanProgressMaxValue ||
-								lastProgressUpdate + progressUpdateIntervall < DateTime.UtcNow;
-			if (!pushUpdate) return;
-			lastProgressUpdate = DateTime.UtcNow;
-			var timeRemaining = TimeSpan.FromTicks(DateTime.UtcNow.Subtract(startTime).Ticks *
-									(scanProgressMaxValue - (processedFiles + 1)) / (processedFiles + 1));
-			Progress?.Invoke(this,
-							new ScanProgressChangedEventArgs {
-								CurrentPosition = processedFiles,
-								CurrentFile = path,
-								Elapsed = ElapsedTimer.Elapsed,
-								Remaining = timeRemaining,
-								MaxPosition = scanProgressMaxValue,
-								CurrentStage = string.Empty,
-							});
-			TryDatabaseCheckpoint();
+		void ReportPhase(string key) {
+			Progress?.Invoke(this, new ScanProgressChangedEventArgs {
+				CurrentFile = string.Empty, CurrentStage = T(key), MaxPosition = 1, Elapsed = ElapsedTimer.Elapsed
+			});
 		}
 
-		// Reports what's happening to a file mid-processing without advancing the file counter.
-		// Throttled to the same cadence as IncrementProgress so a stuck file's last-reported
-		// stage (e.g. "sampling frame 2/5") hints at where it froze.
-		void ReportStage(string path, string stage, int stageCurrent = 0, int stageMax = 0) {
-			if (lastProgressUpdate + progressUpdateIntervall > DateTime.UtcNow) return;
-			lastProgressUpdate = DateTime.UtcNow;
-			var timeRemaining = TimeSpan.FromTicks(DateTime.UtcNow.Subtract(startTime).Ticks *
-									(scanProgressMaxValue - (processedFiles + 1)) / (processedFiles + 1));
-			Progress?.Invoke(this,
-							new ScanProgressChangedEventArgs {
-								CurrentPosition = processedFiles,
-								CurrentFile = path,
-								Elapsed = ElapsedTimer.Elapsed,
-								Remaining = timeRemaining,
-								MaxPosition = scanProgressMaxValue,
-								CurrentStage = stage,
-								StageCurrent = stageCurrent,
-								StageMax = stageMax,
-							});
+		readonly object progressLock = new();
+
+		void IncrementProgress(string path, string stage = "", bool checkpoint = true) {
+			PublishProgress(path, stage, advance: true);
+			if (checkpoint) TryDatabaseCheckpoint();
+		}
+
+		void ReportStage(string path, string stage, int stageCurrent = 0, int stageMax = 0) =>
+			PublishProgress(path, stage, advance: false, stageCurrent, stageMax);
+
+		bool PublishProgress(string path, string stage, bool advance, int stageCurrent = 0, int stageMax = 0) {
+			lock (progressLock) {
+				if (advance) processedFiles++;
+				var now = DateTime.UtcNow;
+				if ((!advance || processedFiles != scanProgressMaxValue) &&
+					lastProgressUpdate + progressUpdateIntervall > now) return false;
+				lastProgressUpdate = now;
+				if (path.Length != 0 && LiveBlacklist?.MatchesFile(path) == true) {
+					path = string.Empty;
+					stage = T("Scan.Stage.Skipped");
+					stageCurrent = stageMax = 0;
+				}
+				var remaining = processedFiles <= 0 || processedFiles >= scanProgressMaxValue
+					? TimeSpan.Zero
+					: TimeSpan.FromTicks((now - startTime).Ticks / processedFiles * (scanProgressMaxValue - processedFiles));
+				Progress?.Invoke(this, new ScanProgressChangedEventArgs {
+					CurrentPosition = processedFiles, CurrentFile = path, Elapsed = ElapsedTimer.Elapsed,
+					Remaining = remaining, MaxPosition = scanProgressMaxValue, CurrentStage = stage,
+					StageCurrent = stageCurrent, StageMax = stageMax
+				});
+				return true;
+			}
 		}
 
 		void TryDatabaseCheckpoint() {
 			if (Settings.DatabaseCheckpointIntervalMinutes <= 0) return;
 			var interval = TimeSpan.FromMinutes(Settings.DatabaseCheckpointIntervalMinutes);
-			if (DateTime.UtcNow - lastCheckpointTime < interval) return;
+			if (Stopwatch.GetElapsedTime(Volatile.Read(ref lastCheckpointTime)) < interval) return;
 			lock (checkpointLock) {
-				// Re-check after acquiring lock to avoid duplicate saves from racing threads
-				if (DateTime.UtcNow - lastCheckpointTime < interval) return;
-				lastCheckpointTime = DateTime.UtcNow;
-				DatabaseUtils.SaveDatabase();
-				Logger.Instance.Info(T("Log.DatabaseCheckpoint", DatabaseUtils.Database.Count));
+				if (Stopwatch.GetElapsedTime(lastCheckpointTime) < interval) return;
+				bool saved = DatabaseUtils.SaveScanChanges();
+				Volatile.Write(ref lastCheckpointTime, Stopwatch.GetTimestamp());
+				if (saved) Logger.Instance.TryInfo(T("Log.DatabaseCheckpoint", DatabaseUtils.Database.Count));
 			}
 		}
 
@@ -173,59 +256,226 @@ namespace VDF.Core {
 		/// file (#803).
 		/// </param>
 		public async void StartSearch(bool searchAndCompare = true) {
-			PrepareSearch();
-			SearchTimer.Start();
-			ElapsedTimer.Start();
-			Logger.Instance.InsertSeparator('-');
-			Logger.Instance.Info(T("Log.BuildingFileList"));
-			await BuildFileList(cancelationTokenSource.Token);
-			Logger.Instance.Info(T("Log.FinishedBuildingFileList", SearchTimer.StopGetElapsedAndRestart()));
-			FilesEnumerated?.Invoke(this, new EventArgs());
-			Logger.Instance.Info(T("Log.GatheringMediaInfo"));
-			if (!cancelationTokenSource.IsCancellationRequested)
-				await GatherInfos();
-			Logger.Instance.Info(T("Log.FinishedGatheringHashes", SearchTimer.StopGetElapsedAndRestart()));
-			// Save before signaling completion: consumers (e.g. the CLI) may treat the
-			// event as "done" and exit the process, which previously killed this thread
-			// mid-write and left a torn ScannedFiles_new.db behind.
-			DatabaseUtils.SaveDatabase();
-			BuildingHashesDone?.Invoke(this, new EventArgs());
-			if (!cancelationTokenSource.IsCancellationRequested) {
-				if (searchAndCompare)
-					StartCompare();
-				else
-					isScanning = false; // search-only: no StartCompare to clear it
+			try {
+				PrepareSearch();
+				// A full scan explicitly supersedes any interrupted incremental job.
+				try {
+					IncrementalScanStateStore.Delete(Settings.CustomDatabaseFolder);
+				}
+				catch (Exception ex) {
+					Logger.Instance.Info($"Failed to discard pending incremental scan state: {ex.Message}");
+				}
+				SearchTimer.Start();
+				ElapsedTimer.Start();
+				Logger.Instance.InsertSeparator('-');
+				ReportPhase("Log.BuildingFileList");
+				Logger.Instance.Info(T("Log.BuildingFileList"));
+				await BuildFileList(cancelationTokenSource.Token);
+				Logger.Instance.Info(T("Log.FinishedBuildingFileList", SearchTimer.StopGetElapsedAndRestart()));
+				FilesEnumerated?.Invoke(this, new EventArgs());
+				Logger.Instance.Info(T("Log.GatheringMediaInfo"));
+				if (!cancelationTokenSource.IsCancellationRequested)
+					await GatherInfos();
+				Logger.Instance.Info(T("Log.FinishedGatheringHashes", SearchTimer.StopGetElapsedAndRestart()));
+				// Save before signaling completion: consumers (e.g. the CLI) may treat the
+				// event as "done" and exit the process, which previously killed this thread
+				// mid-write and left a torn ScannedFiles_new.db behind.
+				ReportPhase("Scan.Stage.Saving");
+				await Task.Run(DatabaseUtils.SaveScanChanges);
+				if (!searchAndCompare) isScanning = false;
+				BuildingHashesDone?.Invoke(this, new EventArgs());
+				if (cancelationTokenSource.IsCancellationRequested)
+					AbortScan();
+				else if (searchAndCompare)
+					await StartCompareAsync(continueScan: true);
 			}
-			else {
-				ScanAborted?.Invoke(this, new EventArgs());
-				Logger.Instance.Info(T("Log.ScanAborted"));
-				isScanning = false;
+			catch (OperationCanceledException) {
+				AbortScan();
+			}
+			catch (Exception ex) {
+				FailScan(ex);
 			}
 		}
 
-		public async void StartCompare() {
-			PrepareCompare();
-			SearchTimer.Start();
-			ElapsedTimer.Start();
-			Logger.Instance.Info(T("Log.ScanForDuplicates"));
-			if (!cancelationTokenSource.IsCancellationRequested)
-				await Task.Run(ScanForDuplicates, cancelationTokenSource.Token);
-			if (!cancelationTokenSource.IsCancellationRequested && Settings.EnablePartialClipDetection)
-				await Task.Run(ScanForPartialDuplicates, cancelationTokenSource.Token);
+		/// <summary>
+		/// Enumerates and hashes new or changed files, then compares only pairs where at
+		/// least one endpoint is new or changed. Existing consumers can merge the fresh
+		/// pairs into a curated result list without rebuilding or discarding that list.
+		/// </summary>
+		public async void StartIncrementalSearch(bool searchAndCompare = true) {
+			try {
+				PrepareSearch();
+				incrementalScanActive = true;
+				IncrementalScanState pendingState = IncrementalScanStateStore.Load(
+					Settings.CustomDatabaseFolder, message => Logger.Instance.Info(message));
+				lastIncrementalPaths.UnionWith(pendingState.ChangedPaths);
+				lastRemovedPaths.UnionWith(pendingState.RemovedPaths);
+				if (pendingState.HasPendingWork)
+					Logger.Instance.Info(
+						$"Resuming interrupted incremental scan: {lastIncrementalPaths.Count:N0} changed path(s), " +
+						$"{lastRemovedPaths.Count:N0} removed path(s).");
+				else
+					// Persist the intent before walking any directory. If power is lost while
+					// enumerating a large network library, the next click still knows that the
+					// interrupted incremental job must be rebuilt and resumed.
+					IncrementalScanStateStore.Save(
+						Settings.CustomDatabaseFolder, [], [], needsEnumeration: true);
+				SearchTimer.Start();
+				ElapsedTimer.Start();
+				Logger.Instance.InsertSeparator('-');
+				ReportPhase("Log.BuildingFileList");
+				Logger.Instance.Info(T("Log.BuildingFileList"));
+				await BuildFileList(cancelationTokenSource.Token, incremental: true);
+				foreach (string path in deferredRemovedPaths)
+					if (lastIncrementalPaths.Remove(path))
+						deferredChangedPaths.Add(path);
+				IncrementalScanStateStore.Save(
+					Settings.CustomDatabaseFolder, lastIncrementalPaths.Concat(deferredChangedPaths),
+					lastRemovedPaths.Concat(deferredRemovedPaths),
+					needsEnumeration: cancelationTokenSource.IsCancellationRequested);
+				Logger.Instance.Info(T("Log.FinishedBuildingFileList", SearchTimer.StopGetElapsedAndRestart()));
+				FilesEnumerated?.Invoke(this, new EventArgs());
+				Logger.Instance.Info(T("Log.GatheringMediaInfo"));
+				if (!cancelationTokenSource.IsCancellationRequested)
+					await GatherInfos();
+				enumeratedForGather = null;
+				Logger.Instance.Info(T("Log.FinishedGatheringHashes", SearchTimer.StopGetElapsedAndRestart()));
+				ReportPhase("Scan.Stage.Saving");
+				await Task.Run(DatabaseUtils.SaveScanChanges);
+				if (!searchAndCompare) isScanning = false;
+				BuildingHashesDone?.Invoke(this, new EventArgs());
+				if (cancelationTokenSource.IsCancellationRequested)
+					AbortScan();
+				else if (searchAndCompare)
+					await StartCompareAsync(continueScan: true);
+			}
+			catch (OperationCanceledException) {
+				AbortScan();
+			}
+			catch (Exception ex) {
+				FailScan(ex);
+			}
+		}
+
+		public async void StartCompare() => await StartCompareAsync(continueScan: false);
+
+		async Task StartCompareAsync(bool continueScan) {
+			bool wasIncremental = incrementalScanActive;
+			try {
+				PrepareCompare(continueScan);
+				var cancellationToken = cancelationTokenSource.Token;
+				var pause = pauseTokenSource;
+				if (!pause.IsPaused) ElapsedTimer.Start();
+				ReportPhase("Scan.Stage.Validating");
+				Logger.Instance.Info("Checking cached file paths before comparison...");
+				await Task.Run(() => ValidateComparisonFiles(pause, cancellationToken), cancellationToken);
+				cancellationToken.ThrowIfCancellationRequested();
+				if (!pause.IsPaused) {
+					SearchTimer.Start();
+					ElapsedTimer.Start();
+				}
+				ReportPhase("Log.ScanForDuplicates");
+				Logger.Instance.Info(T("Log.ScanForDuplicates"));
+				if (!cancelationTokenSource.IsCancellationRequested)
+					await Task.Run(ScanForDuplicates, cancelationTokenSource.Token);
+				if (cancelationTokenSource.IsCancellationRequested) {
+					AbortScan();
+					return;
+				}
+				if (!cancelationTokenSource.IsCancellationRequested && Settings.EnablePartialClipDetection) {
+					ReportPhase("Scan.Stage.Partial");
+					await Task.Run(ScanForPartialDuplicates, cancelationTokenSource.Token);
+				}
+				if (cancelationTokenSource.IsCancellationRequested) {
+					AbortScan();
+					return;
+				}
+				ReportPhase("Log.HighlightingBestResults");
+				if (pause.IsPaused) await Task.Run(() => pause.WaitWhilePaused(cancellationToken), cancellationToken);
+				cancellationToken.ThrowIfCancellationRequested();
+				ApplyPairBlacklistToGroups();
+				SearchTimer.Stop();
+				ElapsedTimer.Stop();
+				Logger.Instance.Info(T("Log.FinishedScanForDuplicates", SearchTimer.Elapsed));
+				LogGroupStatistics();
+				Logger.Instance.Info(T("Log.HighlightingBestResults"));
+				HighlightBestMatches();
+				// Save before signaling completion — see the matching comment in StartSearch.
+				ReportPhase("Scan.Stage.Saving");
+				await Task.Run(DatabaseUtils.SaveScanChanges);
+				if (pause.IsPaused) await Task.Run(() => pause.WaitWhilePaused(cancellationToken), cancellationToken);
+				cancellationToken.ThrowIfCancellationRequested();
+				isScanning = false;
+				PruneExcludedResults();
+				ScanDone?.Invoke(this, new EventArgs());
+				Logger.Instance.Info(T("Log.ScanDone"));
+			}
+			catch (OperationCanceledException) {
+				AbortScan();
+			}
+			catch (Exception ex) {
+				FailScan(ex);
+			}
+			finally {
+				if (wasIncremental)
+					incrementalScanActive = false;
+			}
+		}
+
+		void AbortScan() {
+			enumeratedForGather = null;
+			DatabaseUtils.InvalidateLoadedDatabaseState();
 			SearchTimer.Stop();
 			ElapsedTimer.Stop();
-			Logger.Instance.Info(T("Log.FinishedScanForDuplicates", SearchTimer.Elapsed));
-			LogGroupStatistics();
-			Logger.Instance.Info(T("Log.HighlightingBestResults"));
-			HighlightBestMatches();
-			// Save before signaling completion — see the matching comment in StartSearch.
-			DatabaseUtils.SaveDatabase();
+			LastScanError = null;
 			isScanning = false;
-			ScanDone?.Invoke(this, new EventArgs());
-			Logger.Instance.Info(T("Log.ScanDone"));
+			incrementalScanActive = false;
+			ScanAborted?.Invoke(this, new EventArgs());
+			Logger.Instance.TryInfo(T("Log.ScanAborted"));
+		}
+
+		void FailScan(Exception error) {
+			enumeratedForGather = null;
+			SearchTimer.Stop();
+			ElapsedTimer.Stop();
+			if (!cancelationTokenSource.IsCancellationRequested)
+				cancelationTokenSource.Cancel();
+			if (error is TimeoutException) {
+				// Keep gathered work and the pending incremental marker so a transient
+				// audio stall can resume without permanently excluding the source file.
+				try { DatabaseUtils.SaveDatabase(); }
+				catch (Exception persistenceError) {
+					error = new AggregateException("The scan timed out and its checkpoint could not be saved.", error, persistenceError);
+				}
+			}
+			DatabaseUtils.InvalidateLoadedDatabaseState();
+			LastScanError = error;
+			isScanning = false;
+			incrementalScanActive = false;
+			Logger.Instance.TryInfo($"Scan stopped because of an error: {error}");
+			ScanAborted?.Invoke(this, new EventArgs());
+		}
+
+		/// <summary>
+		/// Retires committed paths from the durable resume marker after the caller
+		/// has persisted the completed incremental result list.
+		/// </summary>
+		public void CompleteIncrementalScan() {
+			if (isScanning)
+				throw new InvalidOperationException("Cannot complete incremental scan while scanning is active.");
+			IncrementalScanStateStore.Save(Settings.CustomDatabaseFolder, deferredChangedPaths, deferredRemovedPaths);
+			lastIncrementalPaths.Clear();
+			lastRemovedPaths.Clear();
+			Logger.Instance.Info(deferredRemovedPaths.Count == 0 && deferredChangedPaths.Count == 0
+				? "Incremental scan result committed; resume state cleared."
+				: $"Incremental scan result committed; {deferredChangedPaths.Count:N0} deferred change(s) and {deferredRemovedPaths.Count:N0} deferred removal(s) retained for a later scan.");
+			deferredRemovedPaths.Clear();
+			deferredChangedPaths.Clear();
 		}
 
 		void PrepareSearch() {
+			enumeratedForGather = null;
+			LastScanError = null;
 			ResetExcludedLogging();
 			//Using VDF.GUI we know fftools exist at this point but VDF.Core might be used in other projects as well
 			if (!Settings.UseNativeFfmpegBinding && !FFmpegExists)
@@ -238,10 +488,18 @@ namespace VDF.Core {
 			CancelAllTasks();
 
 			FfmpegEngine.HardwareAccelerationMode = Settings.HardwareAccelerationMode;
+			FfmpegEngine.BeginHardwareAccelerationSession();
 			FfmpegEngine.CustomFFArguments = Settings.CustomFFArguments;
 			FfmpegEngine.UseNativeBinding = Settings.UseNativeFfmpegBinding;
 			DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 			DatabaseUtils.InvalidateDatabaseFolder();
+			incrementalScanActive = false;
+			unchangedInvalidMedia.Clear();
+			hasProbeRetry = false;
+			lastIncrementalPaths.Clear();
+			lastRemovedPaths.Clear();
+			deferredRemovedPaths.Clear();
+			deferredChangedPaths.Clear();
 			Duplicates.Clear();
 			positionList.Clear();
 			ElapsedTimer.Reset();
@@ -268,10 +526,14 @@ namespace VDF.Core {
 		/// A relative path or trailing slash made the StartsWith inclusion check silently skip
 		/// every database entry — scans found 0 duplicates with no hint why (issue #790).
 		/// </summary>
-		void NormalizeScanPaths() {
-			static HashSet<string> Normalize(HashSet<string> paths) {
+		internal void NormalizeScanPaths() {
+			static HashSet<string> Normalize(HashSet<string> paths, bool preservePatterns = false) {
 				var result = new HashSet<string>();
 				foreach (var path in paths) {
+					if (preservePatterns && path.IndexOfAny(['*', '?']) >= 0) {
+						result.Add(path);
+						continue;
+					}
 					string normalized = path;
 					try {
 						normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -282,14 +544,15 @@ namespace VDF.Core {
 				return result;
 			}
 			Settings.IncludeList = Normalize(Settings.IncludeList);
-			Settings.BlackList = Normalize(Settings.BlackList);
+			Settings.BlackList = Normalize(Settings.BlackList, preservePatterns: true);
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		double GetGrayBytesIndex(FileEntry entry, float position) =>
 			entry.GetGrayBytesIndex(position, Settings.MaxSamplingDurationSeconds);
 
-		void PrepareCompare() {
+		void PrepareCompare(bool continueScan) {
+			LastScanError = null;
 			if (positionList.Count == 0) {
 				// Fresh process running compare-only (CLI 'compare' on an existing database):
 				// the list is built during PrepareSearch, which never ran here (issue #790).
@@ -299,23 +562,7 @@ namespace VDF.Core {
 				throw new Exception("Number of thumbnails can't be changed between quick rescans! Rescan has been aborted.");
 			}
 			NormalizeScanPaths();
-			if (DatabaseUtils.Database.Count == 0) {
-				// Also a compare-only concern: the database is normally loaded by
-				// StartSearch's BuildFileList, which never ran in this process (issue #790).
-				DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
-				DatabaseUtils.InvalidateDatabaseFolder();
-				DatabaseUtils.LoadDatabase();
-				// The invalid flag is not persisted and defaults to true; it is normally
-				// cleared per entry by StartSearch's hashing pass. Without this pass a
-				// compare-only run sees every imported entry as invalid (0 files compared).
-				foreach (FileEntry entry in DatabaseUtils.Database) {
-					entry.invalid = InvalidEntry(entry, out _, out string? reason);
-					if (entry.invalid && reason != null)
-						LogExcludedFile(entry, reason);
-				}
-			}
-
-			CancelAllTasks();
+			if (!continueScan) CancelAllTasks();
 
 			Duplicates.Clear();
 			SearchTimer.Reset();
@@ -323,6 +570,23 @@ namespace VDF.Core {
 				ElapsedTimer.Reset();
 
 			isScanning = true;
+		}
+
+		void ValidateComparisonFiles(PauseTokenSource pause, CancellationToken cancellationToken) {
+			if (!DatabaseUtils.LoadDatabase(Settings.CustomDatabaseFolder, onlyIfNeeded: true))
+				throw new IOException("The selected scan database could not be loaded.");
+			InitProgress(DatabaseUtils.Database.Count);
+			string validating = T("Scan.Stage.Validating");
+			// Cached invalid flags are transient. File.Exists can block on network drives.
+			foreach (FileEntry entry in DatabaseUtils.Database) {
+				cancellationToken.ThrowIfCancellationRequested();
+				pause.WaitWhilePaused(cancellationToken);
+				entry.invalid = InvalidEntry(entry, out _, out string? reason);
+				if (entry.invalid && reason != null)
+					LogExcludedFile(entry, reason);
+				// Validation walks cache records, including exclusions. It does not decode media.
+				IncrementProgress(string.Empty, validating, checkpoint: false);
+			}
 		}
 
 		void CancelAllTasks() {
@@ -333,17 +597,28 @@ namespace VDF.Core {
 			isScanning = false;
 		}
 
-		Task BuildFileList(CancellationToken cancellationToken) => Task.Run(() => {
-
-			DatabaseUtils.LoadDatabase();
+		Task BuildFileList(CancellationToken cancellationToken, bool incremental = false) => Task.Run(() => {
+			if (!DatabaseUtils.LoadDatabase(Settings.CustomDatabaseFolder, onlyIfNeeded: true))
+				throw new IOException("The scan database could not be loaded.");
 			if (DatabaseUtils.DbVersion < 2)
 				Settings.UsePHashing = false;
+			Dictionary<string, FileIdentity>? baseline = null;
+			if (incremental) {
+				baseline = new Dictionary<string, FileIdentity>(
+					CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+				foreach (FileEntry entry in DatabaseUtils.Database)
+					baseline[entry.Path] = GetFileIdentity(entry);
+			}
 
 			int oldFileCount = DatabaseUtils.Database.Count;
+			HashSet<string>? enumeratedPaths = incremental ? new(
+				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) : null;
+			List<string>? successfullyEnumeratedRoots = incremental ? new() : null;
 
 			foreach (string path in Settings.IncludeList) {
 				if (cancellationToken.IsCancellationRequested)
 					return;
+				if (NewlyExcluded(path)) continue;
 				if (!Directory.Exists(path)) {
 					// A disconnected network drive or removed folder would otherwise be
 					// skipped without a trace, making the scan look broken (0 files found).
@@ -351,10 +626,12 @@ namespace VDF.Core {
 					continue;
 				}
 
-				foreach (FileInfo file in FileUtils.GetFilesRecursive(path, Settings.IgnoreReadOnlyFolders, Settings.IgnoreReparsePoints,
-					Settings.IncludeSubDirectories, Settings.IncludeImages, Settings.BlackList.ToList(), cancellationToken)) {
+				foreach (FileInfo file in FileUtils.EnumerateFilesRecursive(path, Settings.IgnoreReadOnlyFolders, Settings.IgnoreReparsePoints,
+					Settings.IncludeSubDirectories, Settings.IncludeImages, Settings.BlackList.ToList(), cancellationToken,
+					Settings.ExcludeGeneratedFrames, NewlyExcluded)) {
 					if (cancellationToken.IsCancellationRequested)
 						return;
+					if (LiveBlacklist?.MatchesFile(file.FullName) == true) continue;
 					FileEntry fEntry;
 					try {
 						fEntry = new(file);
@@ -364,33 +641,144 @@ namespace VDF.Core {
 						Logger.Instance.Info($"Skipped file '{file}' because of {e}");
 						continue;
 					}
-					if (!DatabaseUtils.Database.TryGetValue(fEntry, out var dbEntry))
+					enumeratedPaths?.Add(fEntry.Path);
+					bool isNewOrChanged = incremental &&
+						(!baseline!.TryGetValue(fEntry.Path, out FileIdentity identity) ||
+							!HasSameFileIdentity(identity, fEntry));
+					if (!DatabaseUtils.Database.TryGetValue(fEntry, out var dbEntry)) {
 						DatabaseUtils.Database.Add(fEntry);
-					else if (fEntry.DateCreated != dbEntry.DateCreated ||
-							fEntry.DateModified != dbEntry.DateModified ||
-							fEntry.FileSize != dbEntry.FileSize) {
+						DatabaseUtils.MarkDirty();
+					}
+					else if (!TryPreserveExistingFileEntry(dbEntry, fEntry)) {
 						// -> Modified or different file
 						DatabaseUtils.Database.Remove(dbEntry);
 						DatabaseUtils.Database.Add(fEntry);
+						DatabaseUtils.MarkDirty();
+						unchangedInvalidMedia.Remove(fEntry.Path);
 					}
+					else if (incremental && !Settings.AlwaysRetryFailedSampling && dbEntry.mediaInfo == null && dbEntry.Flags.Has(EntryFlags.InvalidMediaContent))
+						unchangedInvalidMedia.Add(fEntry.Path);
+					else if (incremental && !hasProbeRetry && !dbEntry.IsImage &&
+						(dbEntry.mediaInfo == null || dbEntry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending)) &&
+						(Settings.AlwaysRetryFailedSampling || !dbEntry.Flags.Has(EntryFlags.ThumbnailError) ||
+							dbEntry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending)) &&
+						!InvalidEntry(dbEntry, out _, out _))
+						hasProbeRetry = true;
+					if (isNewOrChanged)
+						lastIncrementalPaths.Add(fEntry.Path);
 				}
+				if (incremental)
+					successfullyEnumeratedRoots!.Add(path);
+			}
+
+			if (incremental && !cancellationToken.IsCancellationRequested) {
+				try {
+					enumeratedForGather = enumeratedPaths;
+					var (checkedPaths, skippedPaths) = ReconcileRemovedPaths(baseline!.Keys.Where(path => LiveBlacklist?.MatchesFile(path) != true), enumeratedPaths!,
+						successfullyEnumeratedRoots!, lastRemovedPaths, deferredRemovedPaths,
+						Settings.IncludeSubDirectories, null, cancellationToken);
+					Logger.Instance.Info($"Incremental removal check: {checkedPaths:N0} existence checks, " +
+						$"{skippedPaths:N0} out-of-scope checks skipped.");
+				}
+				catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
+					return;
+				}
+				if (lastRemovedPaths.Count > 0)
+					Logger.Instance.Info($"Incremental scan: {lastRemovedPaths.Count:N0} database file(s) are no longer present on disk.");
 			}
 
 			Logger.Instance.Info($"Files in database: {DatabaseUtils.Database.Count:N0} ({DatabaseUtils.Database.Count - oldFileCount:N0} files added)");
+			if (incremental)
+				Logger.Instance.Info($"Incremental scan: {lastIncrementalPaths.Count:N0} new or changed file(s) will be compared against the existing database.");
 		});
+
+		internal static (int CheckedPaths, int SkippedPaths) ReconcileRemovedPaths(
+			IEnumerable<string> baselinePaths, IReadOnlySet<string> enumeratedPaths,
+			IReadOnlyList<string> scannedRoots, HashSet<string> pendingRemovals,
+			HashSet<string> deferredRemovals, bool recursive, Func<string, bool?>? fileExists,
+			CancellationToken cancellationToken) {
+			int checkedPaths = 0;
+			int skippedPaths = 0;
+			// Verify only in-scope misses. Keep unknown removals in the checkpoint.
+			var pending = new HashSet<string>(pendingRemovals.Comparer);
+			var deferred = new HashSet<string>(deferredRemovals.Comparer);
+			var probes = new HashSet<string>(pendingRemovals.Comparer);
+			foreach (string path in pendingRemovals)
+				if (!enumeratedPaths.Contains(path) && !QueueCheck(path)) deferred.Add(path);
+			foreach (string path in baselinePaths) {
+				cancellationToken.ThrowIfCancellationRequested();
+				if (!enumeratedPaths.Contains(path) && !pendingRemovals.Contains(path) &&
+					!deferredRemovals.Contains(path)) QueueCheck(path);
+			}
+			var results = fileExists == null ? FileAvailability.ProbeBatch(probes, cancellationToken) : null;
+			foreach (string path in probes) {
+				cancellationToken.ThrowIfCancellationRequested();
+				var exists = fileExists == null ? results![path] : fileExists(path);
+				if (exists == false) pending.Add(path);
+				else if (exists == null) deferred.Add(path);
+			}
+			pendingRemovals.Clear();
+			pendingRemovals.UnionWith(pending);
+			deferredRemovals.UnionWith(deferred);
+			return (checkedPaths, skippedPaths);
+
+			bool QueueCheck(string path) {
+				cancellationToken.ThrowIfCancellationRequested();
+				string? folder = Path.GetDirectoryName(path);
+				if (folder != null && scannedRoots.Any(root => IsInRoot(folder, root))) {
+					checkedPaths++;
+					probes.Add(path);
+					return true;
+				}
+				skippedPaths++;
+				return false;
+			}
+
+			bool IsInRoot(string folder, string root) {
+				if (!recursive)
+					return folder.Equals(root, CoreUtils.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+				string relativePath = Path.GetRelativePath(root, folder);
+				return !Path.IsPathRooted(relativePath) && relativePath != ".." &&
+					!relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+					!relativePath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
+			}
+		}
 
 		// Check if entry should be excluded from the scan for any reason
 		// Returns true if the entry is invalid (should be excluded)
-		bool InvalidEntry(FileEntry entry, out bool reportProgress, out string? reason) {
+		bool InvalidEntry(FileEntry entry, out bool reportProgress, out string? reason) =>
+			InvalidEntry(entry, out reportProgress, out reason, out _);
+
+		bool CanReuseEnumeration(FileEntry entry) {
+			if (enumeratedForGather?.Contains(entry.Path) != true || lastIncrementalPaths.Contains(entry.Path) ||
+				entry.mediaInfo == null || entry.grayBytes is not { Count: > 0 } ||
+				entry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending | EntryFlags.ThumbnailError))
+				return false;
+			if (entry.IsImage) return true;
+			if (Settings.EnablePartialClipDetection && entry.AudioFingerprint == null &&
+				!entry.Flags.Any(EntryFlags.NoAudioTrack | EntryFlags.AudioFingerprintError | EntryFlags.SilentAudioTrack))
+				return false;
+			foreach (float position in positionList)
+				if (!entry.grayBytes.TryGetValue(GetGrayBytesIndex(entry, position), out var frame) || frame is not { Length: > 0 })
+					return false;
+			return true;
+		}
+
+		bool InvalidEntry(FileEntry entry, out bool reportProgress, out string? reason, out bool missing) {
 			reportProgress = true;
 			reason = null;
+			missing = false;
 
 			if (Settings.IncludeImages == false && entry.IsImage) {
 				reason = "image files are disabled";
 				return true;
 			}
-			if (Settings.BlackList.Any(f => IsBlackListed(entry.Folder, f))) {
+			if (NewlyExcluded(entry.Folder) || Settings.BlackList.Any(f => IsBlackListed(entry.Folder, f))) {
 				reason = "path is in the excluded directories list";
+				return true;
+			}
+			if (Settings.ExcludeGeneratedFrames && GeneratedFramesFilter.IsGeneratedFramesVideo(entry.Path)) {
+				reason = "generated frame-extraction video is excluded";
 				return true;
 			}
 
@@ -426,16 +814,36 @@ namespace VDF.Core {
 				return true;
 			}
 			if (entry.Flags.Has(EntryFlags.TooDark)) {
-				reason = "file is marked as too dark";
-				return true;
+				// Older partial-cache scans could mark the whole video dark based on
+				// just one newly sampled black frame. Existing usable requested frames
+				// are enough to invalidate that stale marker without decoding again.
+				lock (DatabaseUtils.SyncRoot) {
+					bool hasUsableFrame = !entry.IsImage && entry.mediaInfo != null && positionList.Any(position =>
+						entry.grayBytes.TryGetValue(GetGrayBytesIndex(entry, position), out var frame) &&
+						frame != null && GrayBytesUtils.VerifyGrayScaleValues(frame));
+					if (hasUsableFrame) {
+						entry.Flags.Set(EntryFlags.TooDark, false);
+						DatabaseUtils.MarkDirty();
+					}
+					else {
+						reason = "file is marked as too dark";
+						return true;
+					}
+				}
 			}
-			if (!Settings.IncludeNonExistingFiles && !File.Exists(entry.Path))
+			// Fresh directory metadata covers the first existence check for cached rows.
+			// Always check again after sampling, including a standalone compare.
+			if (!Settings.IncludeNonExistingFiles && !CanReuseEnumeration(entry) && !File.Exists(entry.Path))
 			{
+				missing = true;
 				reason = "file does not exist";
 				return true;
 			}
 			if (!FileUtils.IsPathFFmpegSafe(entry.Path)) {
-				entry.Flags.Set(EntryFlags.MetadataError);
+				if (!entry.Flags.Has(EntryFlags.MetadataError)) {
+					entry.Flags.Set(EntryFlags.MetadataError);
+					DatabaseUtils.MarkDirty();
+				}
 				reason = "path contains characters not encodable to UTF-8 (e.g. lone surrogate from a mangled emoji) — FFmpeg cannot open it";
 				return true;
 			}
@@ -467,6 +875,7 @@ namespace VDF.Core {
 						FileAttributes attributes = File.GetAttributes(entry.Path);
 						entry.Flags.Set(EntryFlags.ReparsePoint, (attributes & FileAttributes.ReparsePoint) != 0);
 						entry.Flags.Set(EntryFlags.ReparsePointChecked);
+						DatabaseUtils.MarkDirty();
 					}
 					catch { } // missing/inaccessible file — the existence check above already covers it
 				}
@@ -495,8 +904,15 @@ namespace VDF.Core {
 			entry.invalid || entry.mediaInfo == null || entry.Flags.Has(EntryFlags.ThumbnailError) || (!entry.IsImage && entry.grayBytes.Count < Settings.ThumbnailCount);
 
 		public static Task<bool> LoadDatabase() => Task.Run(DatabaseUtils.LoadDatabase);
+		public static Task<bool> LoadDatabase(string? customDatabaseFolder) =>
+			Task.Run(() => DatabaseUtils.LoadDatabase(customDatabaseFolder, onlyIfNeeded: false));
+		public static Task<bool> EnsureDatabaseLoaded(string? customDatabaseFolder) =>
+			Task.Run(() => DatabaseUtils.LoadDatabase(customDatabaseFolder, onlyIfNeeded: true));
 		public static void SaveDatabase() => DatabaseUtils.SaveDatabase();
-		public static void RemoveFromDatabase(FileEntry dbEntry) => DatabaseUtils.Database.Remove(dbEntry);
+		public static void RemoveFromDatabase(FileEntry dbEntry) {
+			lock (DatabaseUtils.SyncRoot)
+				if (DatabaseUtils.Database.Remove(dbEntry)) DatabaseUtils.MarkDirty();
+		}
 		public static void UpdateFilePathInDatabase(string newPath, FileEntry dbEntry) => DatabaseUtils.UpdateFilePath(newPath, dbEntry);
 #pragma warning disable CS8601 // Possible null reference assignment
 		public static bool GetFromDatabase(string path, out FileEntry? dbEntry) {
@@ -511,16 +927,26 @@ namespace VDF.Core {
 
 		// Returns true if folderPath is covered by blacklistEntry.
 		// Supports wildcard patterns (*, ?) in blacklistEntry — see https://github.com/0x90d/videoduplicatefinder/issues/582
-		static bool IsBlackListed(string folderPath, string blacklistEntry) {
+		// Kept internal so restored GUI results use exactly the same path rules as a scan.
+		internal static bool IsBlackListed(string folderPath, string blacklistEntry) {
+			if (string.IsNullOrWhiteSpace(folderPath) || string.IsNullOrWhiteSpace(blacklistEntry))
+				return false;
+
 			bool hasWildcard = blacklistEntry.IndexOfAny(['*', '?']) >= 0;
 			if (!hasWildcard) {
-				if (!folderPath.StartsWith(blacklistEntry, StringComparison.OrdinalIgnoreCase))
+				string normalizedFolder = NormalizePath(folderPath);
+				string normalizedBlacklist = NormalizePath(blacklistEntry);
+				if (normalizedFolder.Length == 0 || normalizedBlacklist.Length == 0)
 					return false;
-				if (folderPath.Length == blacklistEntry.Length)
+				// A relative-path check gives exact-or-descendant semantics without
+				// allowing a sibling such as "豁免2" to match "豁免".
+				string relativePath = Path.GetRelativePath(normalizedBlacklist, normalizedFolder);
+				if (relativePath == ".")
 					return true;
-				//Reason: https://github.com/0x90d/videoduplicatefinder/issues/249
-				string relativePath = Path.GetRelativePath(blacklistEntry, folderPath);
-				return !relativePath.StartsWith('.') && !Path.IsPathRooted(relativePath);
+				if (Path.IsPathRooted(relativePath) || relativePath == "..")
+					return false;
+				return !relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+					!relativePath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
 			}
 			// Wildcard pattern without path separators: match against each individual segment of folderPath
 			bool hasSeparator = blacklistEntry.Contains(Path.DirectorySeparatorChar) ||
@@ -528,20 +954,64 @@ namespace VDF.Core {
 			if (!hasSeparator) {
 				string[] segments = folderPath.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
 					StringSplitOptions.RemoveEmptyEntries);
-				return segments.Any(s => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(blacklistEntry, s));
+				return segments.Any(s => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
+					blacklistEntry, s, ignoreCase: CoreUtils.IsWindows));
 			}
 			// Wildcard pattern with path separators: match against the full path
-			return System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(blacklistEntry, folderPath);
+			string normalizedPattern = NormalizePath(blacklistEntry);
+			return System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(
+				normalizedPattern, NormalizePath(folderPath), ignoreCase: CoreUtils.IsWindows);
+
+			static string NormalizePath(string path) {
+				try {
+					return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+				}
+				catch {
+					return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+				}
+			}
 		}
 
 		async Task GatherInfos() {
+			var unavailableProbes = new ConcurrentBag<string>();
+			var recoveredProbes = new ConcurrentBag<FileEntry>();
 			try {
 				InitProgress(DatabaseUtils.Database.Count);
-				await Parallel.ForEachAsync(DatabaseUtils.Database, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, (entry, token) => {
+				string skipped = T("Scan.Stage.Skipped");
+				int parallelism = Settings.MaxDegreeOfParallelism;
+				bool singleDecoder = ResolveGatherParallelism(-1, Settings.HardwareAccelerationMode) == 1;
+				// Overlap probe, image and cache work with video sampling. The shared hardware
+				// permit lives in FfmpegEngine so previews and visual verification obey it too.
+				if (singleDecoder && parallelism == -1)
+					parallelism = Math.Min(Environment.ProcessorCount, 4);
+				if (singleDecoder)
+					Logger.Instance.Info(
+						"CUDA scan safety: hardware decoding is limited to one file at a time.");
+				var probes = new ConcurrentDictionary<string, SemaphoreSlim>(PathComparer.ForCurrentPlatform);
+				SemaphoreSlim EnterProbe(string path, CancellationToken token) {
+					var gate = probes.GetOrAdd(Path.GetPathRoot(path) ?? "", static _ => new SemaphoreSlim(2, 2));
+					gate.Wait(token);
+					return gate;
+				}
+				await Parallel.ForEachAsync(DatabaseUtils.Database, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = parallelism }, (entry, token) => {
 					pauseTokenSource.WaitWhilePaused(token);
-
+					var before = (entry.Flags, entry.mediaInfo, entry.grayBytes?.Count, entry.PHashes?.Count, entry.AudioFingerprint, entry.DateCreated);
+					void TrackChanges() {
+						var after = (entry.Flags, entry.mediaInfo, entry.grayBytes?.Count, entry.PHashes?.Count, entry.AudioFingerprint, entry.DateCreated);
+						if (before == after) return;
+						DatabaseUtils.MarkDirty();
+						before = after;
+					}
+					void FinishEntry(string path, string stage = "") {
+						// A due checkpoint must include this row even if it was the
+						// only change since the previous successful flush.
+						TrackChanges();
+						IncrementProgress(path, stage);
+					}
 					try {
-						entry.invalid = InvalidEntry(entry, out bool reportProgress, out string? invalidReason);
+						entry.invalid = InvalidEntry(entry, out bool reportProgress, out string? invalidReason, out bool missing);
+						if (missing && incrementalScanActive && lastIncrementalPaths.Contains(entry.Path) && !lastRemovedPaths.Contains(entry.Path))
+							unavailableProbes.Add(entry.Path);
 						if (entry.invalid && invalidReason != null)
 							LogExcludedFile(entry, invalidReason);
 
@@ -549,41 +1019,31 @@ namespace VDF.Core {
 						bool skipEntry = false;
 						string? skipReason = null;
 						skipEntry |= entry.invalid;
-						if (!skipEntry && entry.Flags.Has(EntryFlags.ThumbnailError) && !Settings.AlwaysRetryFailedSampling) {
+						if (!skipEntry && unchangedInvalidMedia.Contains(entry.Path)) {
+							skipEntry = true;
+							skipReason = "unchanged file previously failed media format validation";
+						}
+						bool recovering = !entry.IsImage && entry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending);
+						if (!skipEntry && entry.Flags.Has(EntryFlags.ThumbnailError) && !Settings.AlwaysRetryFailedSampling && !recovering) {
 							skipEntry = true;
 							skipReason = "previous thumbnail sampling failed and retry is disabled";
 						}
 
-						if (!skipEntry && !Settings.ScanAgainstEntireDatabase) {
-							if (Settings.IncludeSubDirectories == false) {
-								if (!Settings.IncludeList.Contains(entry.Folder)) {
-									skipEntry = true;
-									skipReason = "path is not in the included directories list";
-								}
-							}
-							else if (!Settings.IncludeList.Any(f => {
-								if (!entry.Folder.StartsWith(f))
-									return false;
-								if (entry.Folder.Length == f.Length)
-									return true;
-								//Reason: https://github.com/0x90d/videoduplicatefinder/issues/249
-								string relativePath = Path.GetRelativePath(f, entry.Folder);
-								return !relativePath.StartsWith('.') && !Path.IsPathRooted(relativePath);
-							})) {
-								skipEntry = true;
-								skipReason = "path is not in the included directories list";
-							}
-						}
-
-						if (skipEntry) {
+						// InvalidEntry already applied the recursive or exact include rules.
+						if (skipEntry || NewlyExcluded(entry.Folder)) {
 							entry.invalid = true;
 							if (!wasInvalid && skipReason != null)
 								LogExcludedFile(entry, skipReason);
 							if (reportProgress)
-								IncrementProgress(entry.Path);
+								FinishEntry(string.Empty, skipped);
 							return ValueTask.CompletedTask;
 						}
-						if (Settings.IncludeNonExistingFiles && entry.grayBytes?.Count > 0) {
+						// Older releases left MetadataError set after a later successful probe.
+						if (recovering && entry.mediaInfo != null) {
+							lock (DatabaseUtils.SyncRoot) entry.Flags.Set(EntryFlags.ProbeComparisonPending);
+							recoveredProbes.Add(entry);
+						}
+						if (!recovering && Settings.IncludeNonExistingFiles && entry.grayBytes?.Count > 0 && (entry.IsImage || entry.mediaInfo != null)) {
 							bool hasAllInformation = entry.IsImage;
 							if (!hasAllInformation) {
 								hasAllInformation = true;
@@ -596,7 +1056,7 @@ namespace VDF.Core {
 							}
 							if (hasAllInformation) {
 								// Thumbnails are cached but audio fingerprint might still be needed
-								if (Settings.EnablePartialClipDetection &&
+								if (Settings.EnablePartialClipDetection && !NewlyExcluded(entry.Folder) &&
 									!entry.IsImage &&
 									!entry.Flags.Has(EntryFlags.NoAudioTrack) &&
 									!entry.Flags.Has(EntryFlags.AudioFingerprintError) &&
@@ -605,25 +1065,46 @@ namespace VDF.Core {
 									string cachedAudioPath = entry.Path;
 									string audioStageLabel = T("Scan.Stage.AudioFingerprint");
 									ReportStage(cachedAudioPath, audioStageLabel);
-									ExtractAudioFingerprint(entry, cancelationTokenSource.Token,
+									ExtractAudioFingerprint(entry, token,
 										onProgress: p => ReportStage(cachedAudioPath, audioStageLabel, (int)(p * 100), 100));
 								}
-								IncrementProgress(entry.Path);
+								FinishEntry(entry.Path);
 								return ValueTask.CompletedTask;
 							}
 						}
 
 						if (entry.mediaInfo == null && !entry.IsImage) {
 							ReportStage(entry.Path, T("Scan.Stage.Probing"));
-							MediaInfo? info = FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging);
+							MediaInfo? info;
+							MediaProbeFailure failure;
+							var probe = EnterProbe(entry.Path, token);
+							try {
+								info = FFProbeEngine.GetMediaInfo(entry.Path, Settings.ExtendedFFToolsLogging, out failure, token);
+							}
+							finally { probe.Release(); }
+							token.ThrowIfCancellationRequested();
+							bool invalidContent = info == null && failure == MediaProbeFailure.InvalidContent && StillHasProbeIdentity(entry);
+							// A newly replaced file also needs usable frames before it can replace
+							// the previous review rows. Probing alone does not make it comparable.
+							recovering = info != null && (recovering || incrementalScanActive);
+							lock (DatabaseUtils.SyncRoot) {
+								entry.Flags.Set(EntryFlags.MetadataError, info == null);
+								entry.Flags.Set(EntryFlags.InvalidMediaContent, invalidContent);
+								entry.Flags.Set(EntryFlags.ProbeComparisonPending, recovering);
+								entry.mediaInfo = info;
+							}
+							if (recovering) recoveredProbes.Add(entry);
 							if (info == null) {
 								entry.invalid = true;
-								entry.Flags.Set(EntryFlags.MetadataError);
-								IncrementProgress(entry.Path);
+								if (incrementalScanActive && !invalidContent && lastIncrementalPaths.Contains(entry.Path) && !lastRemovedPaths.Contains(entry.Path))
+									unavailableProbes.Add(entry.Path);
+								FinishEntry(entry.Path);
 								return ValueTask.CompletedTask;
 							}
-
-							entry.mediaInfo = info;
+						}
+						if (NewlyExcluded(entry.Folder)) {
+							FinishEntry(string.Empty, skipped);
+							return ValueTask.CompletedTask;
 						}
 						// This is for people upgrading from an older VDF version
 						// Or if you create a new database, start and immediately stop the scan and then try to scan again
@@ -632,22 +1113,47 @@ namespace VDF.Core {
 
 
 						if (entry.IsImage && entry.grayBytes.Count == 0) {
-							if (!GetGrayBytesFromImage(entry, Settings.UseExifCreationDate, Settings.ExtendedFFToolsLogging))
-								entry.invalid = true;
+							var probe = EnterProbe(entry.Path, token);
+							try {
+								if (!GetGrayBytesFromImage(
+									entry, Settings.UseExifCreationDate, Settings.ExtendedFFToolsLogging, token))
+									entry.invalid = true;
+							}
+							finally { probe.Release(); }
 						}
 						else if (!entry.IsImage) {
 							string entryPath = entry.Path;
 							int totalSamples = positionList.Count;
 							string samplingLabel = T("Scan.Stage.SamplingFrames");
+							if (recovering) {
+								lock (DatabaseUtils.SyncRoot) {
+									foreach (float sample in positionList) {
+										double position = GetGrayBytesIndex(entry, sample);
+										if (entry.grayBytes.TryGetValue(position, out var bytes) && bytes is not { Length: > 0 }) {
+											entry.grayBytes.Remove(position);
+											entry.PHashes.Remove(position);
+											DatabaseUtils.MarkDirty();
+										}
+									}
+								}
+							}
 							if (!FfmpegEngine.GetGrayBytesFromVideo(entry, positionList, Settings.MaxSamplingDurationSeconds,
 									Settings.ExtendedFFToolsLogging,
-									onSampleComplete: (done) => ReportStage(entryPath, samplingLabel, done, totalSamples)))
+									onSampleComplete: done => {
+										ReportStage(entryPath, samplingLabel, done, totalSamples);
+										// A long file can publish usable frames well before it completes.
+										TryDatabaseCheckpoint();
+									},
+									cancellationToken: token))
 								entry.invalid = true;
+							else if (recovering) {
+								lock (DatabaseUtils.SyncRoot) entry.Flags.Set(EntryFlags.ThumbnailError, false);
+							}
 						}
 
 						// Audio fingerprint — videos only, only when enabled,
 						// skipped if already cached or flagged as having no audio track.
-						if (Settings.EnablePartialClipDetection &&
+						if (Settings.EnablePartialClipDetection && !NewlyExcluded(entry.Folder) &&
 							!entry.IsImage &&
 							!entry.Flags.Has(EntryFlags.NoAudioTrack) &&
 							!entry.Flags.Has(EntryFlags.AudioFingerprintError) &&
@@ -656,14 +1162,24 @@ namespace VDF.Core {
 							string audioPath = entry.Path;
 							string audioLabel = T("Scan.Stage.AudioFingerprint");
 							ReportStage(audioPath, audioLabel);
-							ExtractAudioFingerprint(entry, cancelationTokenSource.Token,
+							ExtractAudioFingerprint(entry, token,
 								onProgress: p => ReportStage(audioPath, audioLabel, (int)(p * 100), 100));
 						}
 
-						IncrementProgress(entry.Path);
+						FinishEntry(entry.Path);
 						return ValueTask.CompletedTask;
 					}
 					catch (OperationCanceledException) {
+						throw;
+					}
+					catch (DatabaseSaveException) {
+						// A checkpoint failure is a persistence failure, not a bad media file.
+						// Let the scan-level handler stop safely without blacklisting this entry.
+						throw;
+					}
+					catch (TimeoutException) {
+						// Surface a retryable scan failure; neither audio nor thumbnail
+						// failure flags may be stamped on a temporarily unavailable file.
 						throw;
 					}
 					catch (Exception ex) {
@@ -673,38 +1189,88 @@ namespace VDF.Core {
 						Logger.Instance.Info($"Unhandled error processing '{entry.Path}': {ex}");
 						entry.invalid = true;
 						entry.Flags.Set(EntryFlags.ThumbnailError);
-						IncrementProgress(entry.Path);
+						FinishEntry(entry.Path);
 						return ValueTask.CompletedTask;
 					}
+					finally { TrackChanges(); }
 				});
 			}
 			catch (OperationCanceledException) { }
 			finally {
+				foreach (string path in unavailableProbes) {
+					lastIncrementalPaths.Remove(path);
+					deferredChangedPaths.Add(path);
+				}
+				var completed = new List<FileEntry>();
+				foreach (var entry in recoveredProbes) {
+					if (entry.Flags.Has(EntryFlags.TooDark)) {
+						completed.Add(entry);
+						continue;
+					}
+					if (InvalidEntryForDuplicateCheck(entry) || !positionList.All(position =>
+						entry.grayBytes.TryGetValue(GetGrayBytesIndex(entry, position), out var bytes) && bytes is { Length: > 0 })) {
+						if (incrementalScanActive) {
+							lastIncrementalPaths.Remove(entry.Path);
+							deferredChangedPaths.Add(entry.Path);
+						}
+						continue;
+					}
+					if (incrementalScanActive) lastIncrementalPaths.Add(entry.Path);
+					completed.Add(entry);
+				}
+				if (incrementalScanActive && !recoveredProbes.IsEmpty)
+					IncrementalScanStateStore.Save(Settings.CustomDatabaseFolder, lastIncrementalPaths.Concat(deferredChangedPaths),
+						lastRemovedPaths.Concat(deferredRemovedPaths), needsEnumeration: cancelationTokenSource.IsCancellationRequested);
+				lock (DatabaseUtils.SyncRoot) {
+					foreach (var entry in completed)
+						entry.Flags.Set(EntryFlags.MetadataError | EntryFlags.InvalidMediaContent | EntryFlags.ProbeComparisonPending, false);
+					if (completed.Count != 0) DatabaseUtils.MarkDirty();
+				}
 				LogExcludedSummary();
 			}
 		}
 
+		static bool StillHasProbeIdentity(FileEntry entry) {
+			try {
+				return HasSameFileIdentity(GetFileIdentity(entry), new FileEntry(entry.Path));
+			}
+			catch (Exception ex) when (FileAvailability.IsUnavailableException(ex)) {
+				return false;
+			}
+		}
+
+		internal static int ResolveGatherParallelism(
+			int configuredParallelism,
+			FFHardwareAccelerationMode hardwareAccelerationMode) =>
+			hardwareAccelerationMode is FFHardwareAccelerationMode.cuda or FFHardwareAccelerationMode.auto
+				? 1
+				: configuredParallelism;
+
 	
-	static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null) {
+	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null) {
 		uint[]? fp = FFTools.ChromaprintEngine.ExtractFingerprint(entry.Path, false, ct, onProgress);
-		if (fp == null) {
-			// null = extraction failed (error or no audio stream)
-			entry.Flags.Set(EntryFlags.AudioFingerprintError);
-			entry.AudioFingerprint = Array.Empty<uint>();
-		}
-		else if (fp.Length == 0) {
-			// FFmpeg ran but produced no samples (file has no usable audio)
-			entry.Flags.Set(EntryFlags.NoAudioTrack);
-			entry.AudioFingerprint = Array.Empty<uint>();
-		}
-		else if (IsSilentFingerprint(fp)) {
-			// Silent tracks produce all-zero fingerprints, which Hamming-match any
-			// other silent track at 100% and cause false-positive partial-clip groups.
-			entry.Flags.Set(EntryFlags.SilentAudioTrack);
-			entry.AudioFingerprint = Array.Empty<uint>();
-		}
-		else {
-			entry.AudioFingerprint = fp;
+		ct.ThrowIfCancellationRequested();
+		lock (DatabaseUtils.SyncRoot) {
+			ct.ThrowIfCancellationRequested();
+			if (fp == null) {
+				// null = extraction failed (error or no audio stream)
+				entry.Flags.Set(EntryFlags.AudioFingerprintError);
+				entry.AudioFingerprint = Array.Empty<uint>();
+			}
+			else if (fp.Length == 0) {
+				// FFmpeg ran but produced no samples (file has no usable audio)
+				entry.Flags.Set(EntryFlags.NoAudioTrack);
+				entry.AudioFingerprint = Array.Empty<uint>();
+			}
+			else if (IsSilentFingerprint(fp)) {
+				// Silent tracks produce all-zero fingerprints, which Hamming-match any
+				// other silent track at 100% and cause false-positive partial-clip groups.
+				entry.Flags.Set(EntryFlags.SilentAudioTrack);
+				entry.AudioFingerprint = Array.Empty<uint>();
+			}
+			else {
+				entry.AudioFingerprint = fp;
+			}
 		}
 	}
 
@@ -784,28 +1350,35 @@ namespace VDF.Core {
 			}
 
 			var gray = new byte[]?[positionList.Count];
+			var pHashes = new ulong?[positionList.Count];
 			for (int j = 0; j < positionList.Count; j++) {
 				double idx = GetGrayBytesIndex(entry, positionList[j]);
 				if (!entry.grayBytes.TryGetValue(idx, out byte[]? data) || data == null)
 					return false;
 				gray[j] = data;
+				if (data.Length == GrayBytesUtils.Side * GrayBytesUtils.Side) {
+					if (!entry.PHashes.TryGetValue(idx, out ulong? hash)) {
+						hash = pHash.PerceptualHash.ComputePHashFromGray32x32(data);
+						lock (DatabaseUtils.SyncRoot) {
+							entry.PHashes[idx] = hash;
+							DatabaseUtils.MarkDirty();
+						}
+					}
+					pHashes[j] = hash;
+				}
 			}
 			entry.compareGray = gray;
+			entry.comparePHashes = pHashes;
 
 			if (usePHashing) {
-				double idx0 = GetGrayBytesIndex(entry, positionList[0]);
-				if (!entry.PHashes.TryGetValue(idx0, out ulong? phash)) {
-					phash = pHash.PerceptualHash.ComputePHashFromGray32x32(gray[0]);
-					entry.PHashes[idx0] = phash; // cache for future quick rescans
-				}
+				ulong? phash = pHashes[0];
 				if (phash == null)
 					LogMissingPHash(entry.Path);
-				entry.comparePHash = phash;
 			}
 			return true;
 		}
 
-		bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong? overridePHash, FileEntry compItem, out float difference) {
+		bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong?[]? overridePHashes, FileEntry compItem, out float difference, bool boundImage = false) {
 			byte[]?[] grayBytes = overrideGray ?? entry.compareGray!;
 			float differenceLimit = 1.0f - Settings.Percent / 100f;
 			bool ignoreBlackPixels = Settings.IgnoreBlackPixels;
@@ -815,6 +1388,7 @@ namespace VDF.Core {
 			if (entry.IsImage) {
 				difference = ignoreBlackPixels || ignoreWhitePixels ?
 								GrayBytesUtils.PercentageDifferenceWithoutSpecificPixels(grayBytes[0]!, compItem.compareGray![0]!, ignoreBlackPixels, ignoreWhitePixels) :
+								boundImage ? GrayBytesUtils.BoundedImageDifference(grayBytes[0]!, compItem.compareGray![0]!, differenceLimit) :
 								GrayBytesUtils.PercentageDifference(grayBytes[0]!, compItem.compareGray![0]!);
 				return difference <= differenceLimit;
 			}
@@ -824,8 +1398,8 @@ namespace VDF.Core {
 
 				// Entries with unrecoverable pHash data were logged once during
 				// snapshot building; they simply never match in pHash mode.
-				ulong? phash = overrideGray != null ? overridePHash : entry.comparePHash;
-				ulong? phash_comp = compItem.comparePHash;
+				ulong? phash = overrideGray != null ? overridePHashes?[0] : entry.comparePHashes?[0];
+				ulong? phash_comp = compItem.comparePHashes?[0];
 				if (phash == null || phash_comp == null) {
 					difference = 1f;
 					return false;
@@ -848,86 +1422,132 @@ namespace VDF.Core {
 					return false;
 			}
 			difference = diffSum / grayBytes.Length;
-			return !float.IsNaN(difference);
+			if (float.IsNaN(difference))
+				return false;
+
+			// Average luminance alone is not enough: unrelated low-contrast frames can
+			// have nearly identical brightness and exceed a 95% threshold. Confirm that
+			// either their low-frequency structure or their edge layout also agrees.
+			ulong?[]? pHashes = overrideGray != null ? overridePHashes : entry.comparePHashes;
+			return VisualStructureUtils.PassesConfirmation(
+				grayBytes, pHashes, compGray, compItem.comparePHashes,
+				out _, out _, requireGradientScore: false);
+		}
+
+		// Both lists follow the database order. An unchanged row can jump straight
+		// to later changed entries, including within a duration bucket.
+		internal sealed class ComparisonCandidates {
+			public readonly List<FileEntry> All = new();
+			List<FileEntry>? changed;
+			public bool HasChanges => changed != null;
+
+			public void Add(FileEntry entry, bool isChanged) {
+				All.Add(entry);
+				if (isChanged)
+					(changed ??= new()).Add(entry);
+			}
+
+			public ReadOnlySpan<FileEntry> After(int index, bool changedOnly) {
+				var entries = CollectionsMarshal.AsSpan(changedOnly ? changed : All);
+				int lo = 0, hi = entries.Length;
+				while (lo < hi) {
+					int mid = lo + (hi - lo) / 2;
+					if (entries[mid].compareIndex <= index) lo = mid + 1;
+					else hi = mid;
+				}
+				return entries[lo..];
+			}
+		}
+
+		internal static ReadOnlySpan<int> DurationBucketRange(int[] sortedKeys, double seconds, double tolerance) {
+			int min = (int)Math.Floor(Math.Max(0d, seconds - tolerance));
+			int max = (int)Math.Min(int.MaxValue, Math.Floor(seconds + tolerance));
+			int start = Array.BinarySearch(sortedKeys, min);
+			int end = Array.BinarySearch(sortedKeys, max);
+			return sortedKeys.AsSpan()[(start < 0 ? ~start : start)..(end < 0 ? ~end : end + 1)];
+		}
+
+		// File metadata can block on an offline share. Only the grouping decision
+		// is made under the merge lock. Materialize each accepted path once later.
+		sealed class PendingDuplicate(FileEntry entry, float difference, Guid groupId, DuplicateFlags flags) {
+			public readonly FileEntry Entry = entry;
+			public Guid GroupId = groupId;
+			public DuplicateItem Materialize(bool useExif) => new(Entry, difference, GroupId, flags, useExif);
 		}
 
 		internal void ScanForDuplicates() {
-			Dictionary<string, DuplicateItem>? duplicateDict = new();
-			// Maps GroupId -> representative FileEntry for that group.
-			// Used to prevent merging groups whose representatives aren't similar.
-			Dictionary<Guid, FileEntry> groupRepresentatives = new();
-			// Maps GroupId -> its members, so merging two groups relabels only the
-			// absorbed group's items instead of scanning every duplicate found so far
-			// while holding the lock.
-			Dictionary<Guid, List<DuplicateItem>> groupMembers = new();
-			int mergesBlocked = 0;
+			if (incrementalScanActive && lastIncrementalPaths.Count == 0) {
+				Duplicates.Clear();
+				Logger.Instance.Info("Incremental scan: no new or changed files; duplicate comparison skipped.");
+				return;
+			}
 			missingPHashFiles.Clear();
-
-			//Exclude existing database entries which not met current scan settings
-			List<FileEntry> ScanList = new();
-
-			Logger.Instance.Info("Prepare list of items to compare...");
-			foreach (FileEntry entry in DatabaseUtils.Database) {
-				if (!InvalidEntryForDuplicateCheck(entry)) {
-					ScanList.Add(entry);
-				}
-			}
-
-			// Materialize per-entry compare snapshots so the per-pair hot path works on
-			// plain arrays instead of probing Dictionary<double,...> with recomputed keys.
-			// Entries whose stored data is incomplete for the current settings are dropped
-			// here (previously they would have failed mid-comparison on every pair).
-			bool usePHashing = Settings.UsePHashing;
-			int droppedSnapshots = 0;
-			{
-				List<FileEntry> validated = new(ScanList.Count);
-				foreach (FileEntry entry in ScanList) {
-					if (TryBuildCompareSnapshot(entry, usePHashing)) {
-						// compareIndex preserves list ordering so symmetric comparisons can be skipped.
-						entry.compareIndex = validated.Count;
-						validated.Add(entry);
-					}
-					else
+			var scanList = new List<FileEntry>();
+			var token = cancelationTokenSource.Token;
+			try {
+				Logger.Instance.Info("Prepare list of items to compare...");
+				int visited = 0, droppedSnapshots = 0;
+				foreach (var entry in DatabaseUtils.Database) {
+					if ((visited++ & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+					if (NewlyExcluded(entry.Folder) || InvalidEntryForDuplicateCheck(entry)) continue;
+					if (!TryBuildCompareSnapshot(entry, Settings.UsePHashing)) {
 						droppedSnapshots++;
+						continue;
+					}
+					entry.compareIndex = scanList.Count;
+					scanList.Add(entry);
 				}
-				ScanList = validated;
+				if (droppedSnapshots > 0)
+					Logger.Instance.Info($"Excluded {droppedSnapshots} file(s) with incomplete cached scan data (missing gray bytes for the current thumbnail positions). Rescan to repopulate.");
+
+				Logger.Instance.Info($"Scanning for duplicates in {scanList.Count:N0} files");
+				InitProgress(scanList.Count);
+				CompareSnapshots(scanList, token);
 			}
-			if (droppedSnapshots > 0)
-				Logger.Instance.Info($"Excluded {droppedSnapshots} file(s) with incomplete cached scan data (missing gray bytes for the current thumbnail positions). Rescan to repopulate.");
+			finally {
+				// A canceled or failed scan must not pin transient arrays in the database.
+				foreach (var entry in scanList) {
+					entry.compareGray = null;
+					entry.comparePHashes = null;
+				}
+			}
+		}
 
-			Logger.Instance.Info($"Scanning for duplicates in {ScanList.Count:N0} files");
-
-			InitProgress(ScanList.Count);
-
-			// Duration buckets are keyed by whole seconds to keep percent-based tolerance intact.
-			const int bucketSizeSeconds = 1;
-			// Avoid bucket overhead for small datasets; fall back to the linear path.
+		void CompareSnapshots(List<FileEntry> scanList, CancellationToken token) {
+			var duplicateDict = new Dictionary<string, PendingDuplicate>();
+			var groupRepresentatives = new Dictionary<Guid, FileEntry>();
+			var groupMembers = new Dictionary<Guid, List<PendingDuplicate>>();
+			int mergesBlocked = 0;
 			const int bucketActivationThreshold = 5000;
-			var imageEntries = new List<FileEntry>();
-			var videoEntries = new List<FileEntry>();
-			var videoBuckets = new Dictionary<int, List<FileEntry>>();
 			const int largeBucketThreshold = 400;
-
-			for (int i = 0; i < ScanList.Count; i++) {
-				var entry = ScanList[i];
-				if (entry.IsImage) {
-					imageEntries.Add(entry);
-					continue;
-				}
-				videoEntries.Add(entry);
-				// Bucket by duration seconds for candidate reduction in the large-data path.
-				int bucketKey = (int)Math.Floor(entry.mediaInfo!.Duration.TotalSeconds / bucketSizeSeconds);
-				if (!videoBuckets.TryGetValue(bucketKey, out var bucket)) {
-					bucket = new List<FileEntry>();
-					videoBuckets.Add(bucketKey, bucket);
-				}
-				bucket.Add(entry);
+			var images = new ComparisonCandidates();
+			var videos = new ComparisonCandidates();
+			var changed = incrementalScanActive ? new bool[scanList.Count] : null;
+			foreach (var entry in scanList) {
+				if ((entry.compareIndex & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+				bool isChanged = changed != null && lastIncrementalPaths.Contains(entry.Path);
+				if (changed != null) changed[entry.compareIndex] = isChanged;
+				(entry.IsImage ? images : videos).Add(entry, isChanged);
 			}
+
+			var videoBuckets = new Dictionary<int, ComparisonCandidates>();
+			if (videos.All.Count >= bucketActivationThreshold) {
+				foreach (var entry in videos.All) {
+					if ((entry.compareIndex & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+					int key = (int)Math.Floor(entry.mediaInfo!.Duration.TotalSeconds);
+					if (!videoBuckets.TryGetValue(key, out var bucket))
+						videoBuckets.Add(key, bucket = new());
+					bucket.Add(entry, changed?[entry.compareIndex] == true);
+				}
+			}
+			int[] keys = videoBuckets.Keys.Order().ToArray();
+			int[] changedKeys = changed == null ? [] : keys.Where(k => videoBuckets[k].HasChanges).ToArray();
+			var options = new ParallelOptions { CancellationToken = token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism };
 
 			void MergeDuplicate(FileEntry entry, FileEntry compItem, float difference, DuplicateFlags flags) {
 				lock (duplicateDict) {
-					bool foundBase = duplicateDict.TryGetValue(entry.Path, out DuplicateItem? existingBase);
-					bool foundComp = duplicateDict.TryGetValue(compItem.Path, out DuplicateItem? existingComp);
+					bool foundBase = duplicateDict.TryGetValue(entry.Path, out PendingDuplicate? existingBase);
+					bool foundComp = duplicateDict.TryGetValue(compItem.Path, out PendingDuplicate? existingComp);
 
 					if (foundBase && foundComp) {
 						//this happens with 4+ identical items:
@@ -944,8 +1564,8 @@ namespace VDF.Core {
 								return; // Representatives aren't similar — don't merge.
 							}
 							Guid groupID = existingComp!.GroupId;
-							List<DuplicateItem> baseMembers = groupMembers[existingBase.GroupId];
-							foreach (DuplicateItem dup in groupMembers[groupID]) {
+							List<PendingDuplicate> baseMembers = groupMembers[existingBase.GroupId];
+							foreach (PendingDuplicate dup in groupMembers[groupID]) {
 								dup.GroupId = existingBase.GroupId;
 								baseMembers.Add(dup);
 							}
@@ -961,7 +1581,7 @@ namespace VDF.Core {
 							mergesBlocked++;
 							return;
 						}
-						var newItem = new DuplicateItem(compItem, difference, existingBase!.GroupId, flags);
+						var newItem = new PendingDuplicate(compItem, difference, existingBase!.GroupId, flags);
 						if (duplicateDict.TryAdd(compItem.Path, newItem))
 							groupMembers[existingBase.GroupId].Add(newItem);
 					}
@@ -972,261 +1592,128 @@ namespace VDF.Core {
 							mergesBlocked++;
 							return;
 						}
-						var newItem = new DuplicateItem(entry, difference, existingComp!.GroupId, flags);
+						var newItem = new PendingDuplicate(entry, difference, existingComp!.GroupId, flags);
 						if (duplicateDict.TryAdd(entry.Path, newItem))
 							groupMembers[existingComp.GroupId].Add(newItem);
 					}
 					else {
 						var groupId = Guid.NewGuid();
-						var compDup = new DuplicateItem(compItem, difference, groupId, flags);
-						var entryDup = new DuplicateItem(entry, difference, groupId, DuplicateFlags.None);
+						var compDup = new PendingDuplicate(compItem, difference, groupId, flags);
+						var entryDup = new PendingDuplicate(entry, difference, groupId, DuplicateFlags.None);
 						duplicateDict.TryAdd(compItem.Path, compDup);
 						duplicateDict.TryAdd(entry.Path, entryDup);
-						groupMembers[groupId] = new List<DuplicateItem> { compDup, entryDup };
+						groupMembers[groupId] = new List<PendingDuplicate> { compDup, entryDup };
 						groupRepresentatives[groupId] = entry;
 					}
 				}
 			}
 
-			bool TryCheckDuplicate(FileEntry entry, FileEntry compItem, byte[]?[]? flippedGrayBytes, ulong? flippedPHash, out float difference, out DuplicateFlags flags) {
-				flags = DuplicateFlags.None;
-				difference = 0;
-				bool isDuplicate = CheckIfDuplicate(entry, null, null, compItem, out difference);
-				if (Settings.CompareHorizontallyFlipped &&
-					CheckIfDuplicate(entry, flippedGrayBytes, flippedPHash, compItem, out float flippedDifference)) {
-					if (!isDuplicate || flippedDifference < difference) {
-						flags |= DuplicateFlags.Flipped;
-						isDuplicate = true;
-						difference = flippedDifference;
-					}
-				}
-				return isDuplicate;
-			}
 
-			double GetDurationToleranceSeconds(double durationSeconds) =>
-				Settings.GetDurationToleranceSeconds(durationSeconds);
+			void CompareEntry(FileEntry entry, ComparisonCandidates? linear, int row) {
+				pauseTokenSource.WaitWhilePaused(token);
+				bool changedOnly = changed != null && !changed[entry.compareIndex];
+				bool image = entry.IsImage;
+				double seconds = image ? 0 : entry.mediaInfo!.Duration.TotalSeconds;
+				double tolerance = image ? 0 : Settings.GetDurationToleranceSeconds(seconds);
+				byte[]?[]? flippedGray = null;
+				ulong?[]? flippedHashes = null;
+				int visited = 0;
 
-			// Compare one entry against candidate buckets (bucketed path).
-			void CompareEntry(FileEntry entry, int entryIndex, IEnumerable<int> candidateBucketKeys) {
-				pauseTokenSource.WaitWhilePaused(cancelationTokenSource.Token);
-
-				float difference = 0;
-				bool isDuplicate;
-				DuplicateFlags flags;
-				byte[]?[]? flippedGrayBytes = null;
-				ulong? flippedPHash = null;
-				double entryDurationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
-				double entryToleranceSeconds = GetDurationToleranceSeconds(entryDurationSeconds);
-
-				if (Settings.CompareHorizontallyFlipped) {
-					flippedGrayBytes = CreateFlippedGrayBytes(entry);
-					if (usePHashing)
-						flippedPHash = pHash.PerceptualHash.ComputePHashFromGray32x32(flippedGrayBytes[0]!);
-				}
-
-				foreach (int bucketKey in candidateBucketKeys) {
-					if (!videoBuckets.TryGetValue(bucketKey, out var bucketEntries))
-						continue;
-					foreach (var compItem in bucketEntries) {
-						int compIndex = compItem.compareIndex;
-						if (compIndex <= entryIndex)
-							continue;
-
-						if (!entry.IsImage) {
-							double compDurationSeconds = compItem.mediaInfo!.Duration.TotalSeconds;
-							double compToleranceSeconds = GetDurationToleranceSeconds(compDurationSeconds);
-							double allowedSeconds = Math.Min(entryToleranceSeconds, compToleranceSeconds);
-							double diffSeconds = Math.Abs(entryDurationSeconds - compDurationSeconds);
-							if (diffSeconds > allowedSeconds)
-								continue;
-						}
-
-						if (Settings.FolderMatchMode == FolderMatchMode.SameFolderOnly &&
-							!SameFolderAtDepth(entry.Folder, compItem.Folder, Settings.SameFolderDepth))
-							continue;
-						if (Settings.FolderMatchMode == FolderMatchMode.DifferentFolderOnly &&
-							SameFolderAtDepth(entry.Folder, compItem.Folder, Settings.SameFolderDepth))
-							continue;
-
-						isDuplicate = TryCheckDuplicate(entry, compItem, flippedGrayBytes, flippedPHash, out difference, out flags);
-
-						if (isDuplicate &&
-							entry.FileSize == compItem.FileSize &&
-							entry.mediaInfo!.Duration == compItem.mediaInfo!.Duration &&
-							Settings.ExcludeHardLinks &&
-							HardLinkUtils.AreSameFile(entry.Path, compItem.Path)) {
-							isDuplicate = false;
-						}
-
-						if (isDuplicate)
-							MergeDuplicate(entry, compItem, difference, flags);
-					}
-				}
-				IncrementProgress(entry.Path);
-			}
-
-			// Images are always compared linearly; bucketing is only applied to videos.
-			void CompareImages() {
-				Action<int> compareAction = i => {
-					var entry = imageEntries[i];
-					byte[]?[]? flippedGrayBytes = null;
-					if (Settings.CompareHorizontallyFlipped)
-						flippedGrayBytes = CreateFlippedGrayBytes(entry);
-					for (int n = i + 1; n < imageEntries.Count; n++) {
-						var compItem = imageEntries[n];
-						float difference = 0;
-						DuplicateFlags flags;
-						if (Settings.FolderMatchMode == FolderMatchMode.SameFolderOnly &&
-							!SameFolderAtDepth(entry.Folder, compItem.Folder, Settings.SameFolderDepth))
-							continue;
-						if (Settings.FolderMatchMode == FolderMatchMode.DifferentFolderOnly &&
-							SameFolderAtDepth(entry.Folder, compItem.Folder, Settings.SameFolderDepth))
-							continue;
-						// Images never take the pHash branch, so no flipped pHash is needed.
-						bool isDuplicate = TryCheckDuplicate(entry, compItem, flippedGrayBytes, null, out difference, out flags);
-
-						if (isDuplicate &&
-							entry.FileSize == compItem.FileSize &&
-							Settings.ExcludeHardLinks &&
-							HardLinkUtils.AreSameFile(entry.Path, compItem.Path)) {
-							isDuplicate = false;
-						}
-
-						if (isDuplicate)
-							MergeDuplicate(entry, compItem, difference, flags);
-					}
-					IncrementProgress(entry.Path);
-				};
-
-				try {
-					if (imageEntries.Count >= largeBucketThreshold) {
-						Parallel.For(0, imageEntries.Count, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, compareAction);
-					}
-					else {
-						for (int i = 0; i < imageEntries.Count; i++)
-							compareAction(i);
-					}
-				}
-				catch (OperationCanceledException) { }
-			}
-
-			// Linear compare path for small datasets to avoid bucket bookkeeping overhead.
-			void CompareVideosLinear() {
-				Action<int> compareAction = i => {
-					pauseTokenSource.WaitWhilePaused(cancelationTokenSource.Token);
-
-					var entry = videoEntries[i];
-					float difference = 0;
-					DuplicateFlags flags;
-					byte[]?[]? flippedGrayBytes = null;
-					ulong? flippedPHash = null;
-					double entryDurationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
-					double entryToleranceSeconds = GetDurationToleranceSeconds(entryDurationSeconds);
-
-					if (Settings.CompareHorizontallyFlipped) {
-						flippedGrayBytes = CreateFlippedGrayBytes(entry);
-						if (usePHashing)
-							flippedPHash = pHash.PerceptualHash.ComputePHashFromGray32x32(flippedGrayBytes[0]!);
-					}
-
-					for (int n = i + 1; n < videoEntries.Count; n++) {
-						var compItem = videoEntries[n];
-						double compDurationSeconds = compItem.mediaInfo!.Duration.TotalSeconds;
-						double compToleranceSeconds = GetDurationToleranceSeconds(compDurationSeconds);
-						double allowedSeconds = Math.Min(entryToleranceSeconds, compToleranceSeconds);
-						double diffSeconds = Math.Abs(entryDurationSeconds - compDurationSeconds);
-						if (diffSeconds > allowedSeconds)
-							continue;
-
-						if (Settings.FolderMatchMode == FolderMatchMode.SameFolderOnly &&
-							!SameFolderAtDepth(entry.Folder, compItem.Folder, Settings.SameFolderDepth))
-							continue;
-						if (Settings.FolderMatchMode == FolderMatchMode.DifferentFolderOnly &&
-							SameFolderAtDepth(entry.Folder, compItem.Folder, Settings.SameFolderDepth))
-							continue;
-
-						bool isDuplicate = TryCheckDuplicate(entry, compItem, flippedGrayBytes, flippedPHash, out difference, out flags);
-						if (isDuplicate &&
-							entry.FileSize == compItem.FileSize &&
-							entry.mediaInfo!.Duration == compItem.mediaInfo!.Duration &&
-							Settings.ExcludeHardLinks &&
-							HardLinkUtils.AreSameFile(entry.Path, compItem.Path)) {
-							isDuplicate = false;
-						}
-
-						if (isDuplicate)
-							MergeDuplicate(entry, compItem, difference, flags);
-					}
-
-					IncrementProgress(entry.Path);
-				};
-
-				try {
-					if (videoEntries.Count >= largeBucketThreshold) {
-						Parallel.For(0, videoEntries.Count, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, compareAction);
-					}
-					else {
-						for (int i = 0; i < videoEntries.Count; i++)
-							compareAction(i);
-					}
-				}
-				catch (OperationCanceledException) { }
-			}
-
-			try {
-				CompareImages();
-
-				if (videoEntries.Count < bucketActivationThreshold) {
-					// Small dataset: keep the simpler linear path.
-					CompareVideosLinear();
+				if (linear != null) {
+					CompareRange(changedOnly ? linear.After(entry.compareIndex, true) :
+						CollectionsMarshal.AsSpan(linear.All)[(row + 1)..]);
 				}
 				else {
-					// Large dataset: use buckets to reduce candidate comparisons.
-					var smallBuckets = videoBuckets.Where(kvp => kvp.Value.Count < largeBucketThreshold).ToList();
-					var largeBuckets = videoBuckets.Where(kvp => kvp.Value.Count >= largeBucketThreshold).ToList();
+					// Traverse only populated seconds, in the same ascending order as
+					// the original range. The other endpoint may have a tighter bound.
+					foreach (int key in DurationBucketRange(changedOnly ? changedKeys : keys, seconds, tolerance)) {
+						if ((visited++ & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+						if (NewlyExcluded(entry.Folder)) break;
+						CompareRange(videoBuckets[key].After(entry.compareIndex, changedOnly));
+					}
+				}
+				pauseTokenSource.WaitWhilePaused(token);
+				IncrementProgress(entry.Path);
 
-					Parallel.ForEach(smallBuckets, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, bucket => {
-						foreach (var entry in bucket.Value) {
-							int entryIndex = entry.compareIndex;
-							double durationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
-							double maxDiffSeconds = GetDurationToleranceSeconds(durationSeconds);
-							double minDuration = Math.Max(0d, durationSeconds - maxDiffSeconds);
-							double maxDuration = durationSeconds + maxDiffSeconds;
-							int minKey = (int)Math.Floor(minDuration / bucketSizeSeconds);
-							int maxKey = (int)Math.Floor(maxDuration / bucketSizeSeconds);
-							CompareEntry(entry, entryIndex, Enumerable.Range(minKey, maxKey - minKey + 1));
+				void CompareRange(ReadOnlySpan<FileEntry> candidates) {
+					foreach (var other in candidates) {
+						if ((visited++ & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+						if (NewlyExcluded(entry.Folder)) break;
+						if (NewlyExcluded(other.Folder)) continue;
+
+						if (!image) {
+							double otherSeconds = other.mediaInfo!.Duration.TotalSeconds;
+							double allowed = Math.Min(tolerance, Settings.GetDurationToleranceSeconds(otherSeconds));
+							if (Math.Abs(seconds - otherSeconds) > allowed) continue;
 						}
-					});
+						if (Settings.FolderMatchMode == FolderMatchMode.SameFolderOnly &&
+							!SameFolderAtDepth(entry.Folder, other.Folder, Settings.SameFolderDepth)) continue;
+						if (Settings.FolderMatchMode == FolderMatchMode.DifferentFolderOnly &&
+							SameFolderAtDepth(entry.Folder, other.Folder, Settings.SameFolderDepth)) continue;
+						if (IsPairBlacklisted(entry.Path, other.Path)) continue;
 
-					foreach (var bucket in largeBuckets) {
-						Parallel.For(0, bucket.Value.Count, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, i => {
-							var entry = bucket.Value[i];
-							int entryIndex = entry.compareIndex;
-							double durationSeconds = entry.mediaInfo!.Duration.TotalSeconds;
-							double maxDiffSeconds = GetDurationToleranceSeconds(durationSeconds);
-							double minDuration = Math.Max(0d, durationSeconds - maxDiffSeconds);
-							double maxDuration = durationSeconds + maxDiffSeconds;
-							int minKey = (int)Math.Floor(minDuration / bucketSizeSeconds);
-							int maxKey = (int)Math.Floor(maxDuration / bucketSizeSeconds);
-							CompareEntry(entry, entryIndex, Enumerable.Range(minKey, maxKey - minKey + 1));
-						});
+						bool duplicate = CheckIfDuplicate(entry, null, null, other, out float difference, boundImage: true);
+						DuplicateFlags flags = DuplicateFlags.None;
+						if (Settings.CompareHorizontallyFlipped) {
+							if (flippedGray == null) {
+								flippedGray = CreateFlippedGrayBytes(entry);
+								if (!image) flippedHashes = VisualStructureUtils.ComputePHashes(flippedGray);
+							}
+							if (CheckIfDuplicate(entry, flippedGray, flippedHashes, other, out float flippedDifference, boundImage: true) &&
+								(!duplicate || flippedDifference < difference)) {
+								flags = DuplicateFlags.Flipped;
+								duplicate = true;
+								difference = flippedDifference;
+							}
+						}
+						if (!duplicate) continue;
+						if (Settings.ExcludeHardLinks && entry.FileSize == other.FileSize &&
+							(image || entry.mediaInfo!.Duration == other.mediaInfo!.Duration) &&
+							HardLinkUtils.AreSameFile(entry.Path, other.Path)) continue;
+						MergeDuplicate(entry, other, difference, flags);
 					}
 				}
 			}
-			catch (OperationCanceledException) { }
+
+			void CompareLinear(ComparisonCandidates entries) {
+				if (entries.All.Count >= largeBucketThreshold)
+					Parallel.For(0, entries.All.Count, options, i => CompareEntry(entries.All[i], entries, i));
+				else
+					for (int i = 0; i < entries.All.Count; i++)
+						CompareEntry(entries.All[i], entries, i);
+			}
+
+			CompareLinear(images);
+			if (videoBuckets.Count == 0)
+				CompareLinear(videos);
+			else {
+				Parallel.ForEach(videoBuckets.Values.Where(b => b.All.Count < largeBucketThreshold), options, bucket => {
+					foreach (var entry in bucket.All)
+						CompareEntry(entry, null, 0);
+				});
+				foreach (var bucket in videoBuckets.Values.Where(b => b.All.Count >= largeBucketThreshold))
+					Parallel.For(0, bucket.All.Count, options, i => CompareEntry(bucket.All[i], null, 0));
+			}
+
+			pauseTokenSource.WaitWhilePaused(token);
 			if (mergesBlocked > 0)
 				Logger.Instance.Info($"Group merge validation: blocked {mergesBlocked} merge(s) where group representatives were not similar");
 			if (missingPHashFiles.Count > 0)
 				Logger.Instance.Info($"pHash comparison: {missingPHashFiles.Count} file(s) had missing pHash data and were skipped in pHash comparisons. Delete the database (or rescan with 'Always retry failed sampling') to recompute.");
-			Duplicates = new HashSet<DuplicateItem>(duplicateDict.Values);
-			SplitDaisyChainGroups();
 
-			// Release the transient snapshots; the gray-byte arrays themselves remain
-			// owned by entry.grayBytes, only the alignment wrappers are dropped.
-			foreach (FileEntry entry in ScanList) {
-				entry.compareGray = null;
-				entry.comparePHash = null;
-			}
+			// Parallel reads, stable publication order for majority-pruning ties.
+			var pending = duplicateDict.Values.ToArray();
+			var rows = new DuplicateItem[pending.Length];
+			options.MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism < 0
+				? Math.Min(4, Environment.ProcessorCount) : Math.Min(4, Settings.MaxDegreeOfParallelism);
+			Parallel.For(0, rows.Length, options, i => {
+				pauseTokenSource.WaitWhilePaused(token);
+				rows[i] = pending[i].Materialize(Settings.UseExifCreationDate);
+			});
+			pauseTokenSource.WaitWhilePaused(token);
+			Duplicates = new HashSet<DuplicateItem>(rows);
+			PruneExcludedResults(highlight: false);
+			SplitDaisyChainGroups(duplicateDict, token);
 		}
 
 
@@ -1236,6 +1723,10 @@ namespace VDF.Core {
 		/// The comparison loop runs in parallel; grouping is applied sequentially afterward.
 		/// </summary>
 		void ScanForPartialDuplicates() {
+			if (incrementalScanActive && lastIncrementalPaths.Count == 0)
+				return;
+			var token = cancelationTokenSource.Token;
+			pauseTokenSource.WaitWhilePaused(token);
 			Logger.Instance.Info("Partial clip detection: building fingerprint index...");
 
 			// Build a quick lookup for paths already covered by visual duplicate groups.
@@ -1248,7 +1739,7 @@ namespace VDF.Core {
 			// at 100% and produce meaningless partial-clip groups. Older scan databases written
 			// before this check may still contain all-zero fingerprints, so filter at read time.
 			var videos = DatabaseUtils.Database
-				.Where(e => !e.invalid && !e.IsImage &&
+				.Where(e => !e.invalid && !e.IsImage && !NewlyExcluded(e.Folder) &&
 						!e.Flags.Has(EntryFlags.SilentAudioTrack) &&
 						e.AudioFingerprint != null && e.AudioFingerprint.Length >= 2 &&
 						!IsSilentFingerprint(e.AudioFingerprint) &&
@@ -1265,31 +1756,33 @@ namespace VDF.Core {
 
 			float simThreshold = (float)Settings.PartialClipSimilarityThreshold;
 
-			// --- Parallel phase: compute all matches without mutating shared state ---
-			var matches = new ConcurrentBag<(int sourceIdx, int clipIdx, float sim, int offsetSec)>();
-			int pairsChecked = 0;
+			var durations = videos.Select(v => (v.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds).ToArray();
+			int[] all = Enumerable.Range(0, videos.Count).ToArray();
+			bool[]? changed = incrementalScanActive ? videos.Select(v => lastIncrementalPaths.Contains(v.Path)).ToArray() : null;
+			int[] changedIndices = changed == null ? [] : all.Where(i => changed[i]).ToArray();
+
+			// Only the first (longest) matching source can claim each clip. Keep
+			// the lowest source index independently of worker completion order.
+			var matches = new ConcurrentDictionary<int, (int sourceIdx, int clipIdx, float sim, int offsetSec)>();
+			long pairsChecked = 0, matchesFound = 0;
 
 			Parallel.For(0, videos.Count - 1,
 				new ParallelOptions {
-					CancellationToken = cancelationTokenSource.Token,
-					MaxDegreeOfParallelism = Math.Max(1, Settings.MaxDegreeOfParallelism)
+					CancellationToken = token,
+					MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism
 				},
 				i => {
+					pauseTokenSource.WaitWhilePaused(token);
 					FileEntry source = videos[i];
-					double sourceSec = (source.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
+					double sourceSec = durations[i];
 					if (sourceSec < 1.0) return;
-
-					for (int j = i + 1; j < videos.Count; j++) {
-						if (cancelationTokenSource.IsCancellationRequested) break;
+					var indices = changed != null && !changed[i] ? changedIndices : all;
+					int visited = 0;
+					foreach (int j in PartialClipRange(indices, durations, sourceSec, Settings.PartialClipMinRatio)) {
+						if ((visited++ & 63) == 0) pauseTokenSource.WaitWhilePaused(token);
+						if (NewlyExcluded(source.Folder)) break;
 						FileEntry clip = videos[j];
-						double clipSec = (clip.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
-						if (clipSec < 1.0) continue;
-
-						// Pre-filter 1: clip must be at least PartialClipMinRatio of source
-						if (clipSec / sourceSec < Settings.PartialClipMinRatio) continue;
-
-						// Pre-filter 2: clip must be shorter than 95% of source (visual dup handles the rest)
-						if (clipSec / sourceSec >= 0.95) continue;
+						if (NewlyExcluded(clip.Folder) || IsPairBlacklisted(source.Path, clip.Path)) continue;
 
 						// Fingerprint block sanity (each block ≈ 1 second)
 						uint[] fpSource = source.AudioFingerprint!;
@@ -1297,10 +1790,14 @@ namespace VDF.Core {
 						if (fpClip.Length >= fpSource.Length) continue;
 
 						Interlocked.Increment(ref pairsChecked);
-						var (sim, offsetSec) = SlidingWindowCompare(fpClip, fpSource, simThreshold);
+						var (sim, offsetSec) = SlidingWindowCompare(fpClip, fpSource, simThreshold, pauseTokenSource, token);
 
-						if (sim >= simThreshold)
-							matches.Add((i, j, sim, offsetSec));
+						if (sim >= simThreshold) {
+							Interlocked.Increment(ref matchesFound);
+							matches.AddOrUpdate(j, static (_, match) => match,
+								static (_, old, match) => old.sourceIdx < match.sourceIdx ? old : match,
+								(sourceIdx: i, clipIdx: j, sim, offsetSec));
+						}
 					}
 				});
 
@@ -1308,7 +1805,8 @@ namespace VDF.Core {
 			// A clip is kept with its first (longest) matching source. Sources whose only
 			// candidate clips are already claimed are skipped entirely - adding them would
 			// produce singleton groups in the result list.
-			var assignments = AssignPartialClipGroups(matches);
+			pauseTokenSource.WaitWhilePaused(token);
+			var assignments = AssignPartialClipGroups(matches.Values);
 
 			// Optional visual gate: drop pairs that match audio but differ visually at the
 			// matched offset (e.g. videos sharing a backing track but otherwise unrelated).
@@ -1317,23 +1815,24 @@ namespace VDF.Core {
 				int beforeCount = assignments.Count;
 				int dropped = 0;
 				var verified = new ConcurrentBag<(int, int, float, int, Guid)>();
-				try {
-					Parallel.ForEach(assignments, new ParallelOptions {
-						CancellationToken = cancelationTokenSource.Token,
-						MaxDegreeOfParallelism = Math.Max(1, Settings.MaxDegreeOfParallelism)
-					}, a => {
-						bool pass = VerifyPartialClipVisually(videos[a.sourceIdx], videos[a.clipIdx], a.offsetSec, out float visualSim);
-						if (pass) {
-							verified.Add(a);
-						}
-						else {
-							Interlocked.Increment(ref dropped);
-							if (Settings.ExtendedFFToolsLogging)
-								Logger.Instance.Info($"[Partial] Visual gate dropped {System.IO.Path.GetFileName(videos[a.clipIdx].Path)} in {System.IO.Path.GetFileName(videos[a.sourceIdx].Path)}: visualSim={visualSim:P1} (threshold {Settings.PartialClipVisualThreshold:P0})");
-						}
-					});
-				}
-				catch (OperationCanceledException) { }
+				Parallel.ForEach(assignments, new ParallelOptions {
+					CancellationToken = token,
+					MaxDegreeOfParallelism = ResolveGatherParallelism(
+						Settings.MaxDegreeOfParallelism == -1 ? Math.Min(4, Environment.ProcessorCount) : Settings.MaxDegreeOfParallelism,
+						Settings.HardwareAccelerationMode)
+				}, a => {
+					pauseTokenSource.WaitWhilePaused(token);
+					if (NewlyExcluded(videos[a.sourceIdx].Folder) || NewlyExcluded(videos[a.clipIdx].Folder)) return;
+					bool pass = VerifyPartialClipVisually(videos[a.sourceIdx], videos[a.clipIdx], a.offsetSec, out float visualSim);
+					if (pass) {
+						verified.Add(a);
+					}
+					else {
+						Interlocked.Increment(ref dropped);
+						if (Settings.ExtendedFFToolsLogging)
+							Logger.Instance.Info($"[Partial] Visual gate dropped {System.IO.Path.GetFileName(videos[a.clipIdx].Path)} in {System.IO.Path.GetFileName(videos[a.sourceIdx].Path)}: visualSim={visualSim:P1} (threshold {Settings.PartialClipVisualThreshold:P0})");
+					}
+				});
 				assignments = verified.OrderBy(a => a.Item1).ThenBy(a => a.Item2).ToList();
 				Logger.Instance.Info($"Partial clip detection: visual gate kept {assignments.Count}/{beforeCount} assignment(s), dropped {dropped}");
 			}
@@ -1341,8 +1840,10 @@ namespace VDF.Core {
 			var addedSources = new HashSet<int>();
 
 			foreach (var (si, ci, sim, offsetSec, groupId) in assignments) {
+				pauseTokenSource.WaitWhilePaused(token);
 				FileEntry source = videos[si];
 				FileEntry clip = videos[ci];
+				if (NewlyExcluded(source.Folder) || NewlyExcluded(clip.Folder)) continue;
 
 				if (Settings.ExtendedFFToolsLogging)
 					Logger.Instance.Info($"[Partial] {System.IO.Path.GetFileName(clip.Path)} in {System.IO.Path.GetFileName(source.Path)}: sim={sim:P1} @ {offsetSec}s (threshold {Settings.PartialClipSimilarityThreshold:P0}, fp {clip.AudioFingerprint!.Length}/{source.AudioFingerprint!.Length} blocks)");
@@ -1355,7 +1856,7 @@ namespace VDF.Core {
 				});
 			}
 
-			Logger.Instance.Info($"Partial clip detection: checked {pairsChecked} pair(s), found {matches.Count} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
+			Logger.Instance.Info($"Partial clip detection: checked {pairsChecked} pair(s), found {matchesFound} candidate match(es), formed {assignments.Count} clip-source assignment(s).");
 		}
 
 		/// <summary>
@@ -1404,8 +1905,9 @@ namespace VDF.Core {
 			}
 			if (srcSampleTimes.Count == 0) return true;
 
-			byte[]?[] srcFrames = FfmpegEngine.GetGrayFrames(source.Path, srcSampleTimes, Settings.ExtendedFFToolsLogging);
-			byte[]?[] clipFrames = FfmpegEngine.GetGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging);
+			byte[]?[] srcFrames = FfmpegEngine.GetGrayFrames(source.Path, srcSampleTimes, Settings.ExtendedFFToolsLogging, cancelationTokenSource.Token);
+			pauseTokenSource.WaitWhilePaused(cancelationTokenSource.Token);
+			byte[]?[] clipFrames = FfmpegEngine.GetGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging, cancelationTokenSource.Token);
 
 			for (int i = 0; i < srcSampleTimes.Count; i++) {
 				byte[]? srcFrame = srcFrames[i];
@@ -1429,6 +1931,26 @@ namespace VDF.Core {
 			if (comparisons == 0) return true;
 			visualSim = simSum / comparisons;
 			return visualSim >= threshold;
+		}
+
+		// The selected indices (all or changed-only) are in descending duration
+		// order. Divide as in the original checks to preserve threshold rounding.
+		internal static ReadOnlySpan<int> PartialClipRange(int[] indices, double[] seconds, double source, double minRatio) {
+			int lo = 0, hi = indices.Length;
+			while (lo < hi) {
+				int mid = lo + (hi - lo) / 2;
+				if (seconds[indices[mid]] / source >= 0.95) lo = mid + 1;
+				else hi = mid;
+			}
+			int first = lo;
+			hi = indices.Length;
+			while (lo < hi) {
+				int mid = lo + (hi - lo) / 2;
+				double clip = seconds[indices[mid]];
+				if (clip < 1.0 || clip / source < minRatio) hi = mid;
+				else lo = mid + 1;
+			}
+			return indices.AsSpan(first, lo - first);
 		}
 
 		/// <summary>
@@ -1465,7 +1987,8 @@ namespace VDF.Core {
 		/// </summary>
 		/// <param name="minSim">Minimum similarity the caller cares about (e.g. the user threshold).
 		/// Offsets that cannot reach this value are skipped via early exit.</param>
-		internal static (float similarity, int offsetBlocks) SlidingWindowCompare(uint[] shorter, uint[] longer, float minSim = 0f) {
+		internal static (float similarity, int offsetBlocks) SlidingWindowCompare(
+			uint[] shorter, uint[] longer, float minSim = 0f, PauseTokenSource? pause = null, CancellationToken token = default) {
 			int lenS = shorter.Length;
 			int lenL = longer.Length;
 			int maxOffset = lenL - lenS;
@@ -1475,11 +1998,27 @@ namespace VDF.Core {
 			int bestOffset = 0;
 
 			for (int offset = 0; offset <= maxOffset; offset++) {
+				if ((offset & 63) == 0) {
+					token.ThrowIfCancellationRequested();
+					pause?.WaitWhilePaused(token);
+				}
 				// The maximum number of differing bits we can tolerate and still
 				// beat the current best (or the caller's minimum threshold).
 				int maxAllowedBits = (int)((1f - Math.Max(bestSim, minSim)) * totalBitsCapacity);
 
-				int totalBits = HammingDistance(shorter, longer, offset, lenS, maxAllowedBits);
+				int totalBits = 0;
+				// Keep checks outside the SIMD loop. Very long clips still yield
+				// within a single offset, even for nearly identical fingerprints.
+				const int chunk = 32768;
+				for (int start = 0; start < lenS; start += chunk) {
+					if (start != 0) {
+						token.ThrowIfCancellationRequested();
+						pause?.WaitWhilePaused(token);
+					}
+					totalBits += HammingDistance(shorter, longer, start, offset,
+						Math.Min(chunk, lenS - start), maxAllowedBits - totalBits);
+					if (totalBits > maxAllowedBits) break;
+				}
 
 				if (totalBits > maxAllowedBits)
 					continue; // early exit triggered inside HammingDistance
@@ -1488,6 +2027,7 @@ namespace VDF.Core {
 				if (sim > bestSim) {
 					bestSim = sim;
 					bestOffset = offset;
+					if (bestSim == 1f) break;
 				}
 			}
 
@@ -1502,14 +2042,14 @@ namespace VDF.Core {
 		/// running total exceeds the budget, avoiding unnecessary work on non-matching offsets.
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		static int HammingDistance(uint[] a, uint[] b, int offset, int len, int maxAllowedBits) {
+		static int HammingDistance(uint[] a, uint[] b, int start, int offset, int len, int maxAllowedBits) {
 			int totalBits = 0;
 			int k = 0;
 
 			// --- Vector256 path (8 × uint per iteration) ---
 			if (Vector256.IsHardwareAccelerated && len >= 8) {
-				ref uint aRef = ref MemoryMarshal.GetArrayDataReference(a);
-				ref uint bRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), offset);
+				ref uint aRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(a), start);
+				ref uint bRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), start + offset);
 
 				for (; k + 8 <= len; k += 8) {
 					var va = Vector256.LoadUnsafe(ref aRef, (nuint)k);
@@ -1528,8 +2068,8 @@ namespace VDF.Core {
 			}
 			// --- Vector128 path (4 × uint per iteration, e.g. ARM NEON) ---
 			else if (Vector128.IsHardwareAccelerated && len >= 4) {
-				ref uint aRef = ref MemoryMarshal.GetArrayDataReference(a);
-				ref uint bRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), offset);
+				ref uint aRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(a), start);
+				ref uint bRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), start + offset);
 
 				for (; k + 4 <= len; k += 4) {
 					var va = Vector128.LoadUnsafe(ref aRef, (nuint)k);
@@ -1545,10 +2085,65 @@ namespace VDF.Core {
 
 			// --- Scalar remainder ---
 			for (; k < len; k++) {
-				totalBits += BitOperations.PopCount(a[k] ^ b[offset + k]);
+				totalBits += BitOperations.PopCount(a[start + k] ^ b[start + offset + k]);
 			}
 
 			return totalBits;
+		}
+
+		internal sealed class SimilarityGraph(int count) {
+			// Store each undirected edge once. The diagonal is implicit.
+			readonly ulong[] bits = new ulong[checked((int)(((long)count * (count - 1) / 2 + 63) / 64))];
+			readonly int[] degrees = new int[count];
+
+			static long Edge(int a, int b) {
+				if (a < b) (a, b) = (b, a);
+				return (long)a * (a - 1) / 2 + b;
+			}
+
+			public void Connect(int a, int b) {
+				long index = Edge(a, b);
+				bits[index >> 6] |= 1UL << (int)(index & 63);
+				degrees[a]++;
+				degrees[b]++;
+			}
+
+			public bool Connected(int a, int b) {
+				if (a == b) return true;
+				long index = Edge(a, b);
+				return (bits[index >> 6] & (1UL << (int)(index & 63))) != 0;
+			}
+
+			// The first pass starts with the degrees counted while building the graph.
+			// For each disjoint pruned component, count its internal edges once.
+			// Keep list order stable so ties remove the same first member as before.
+			public List<int> Prune(List<int> active, bool component, PauseTokenSource pause, CancellationToken token) {
+				if (component) {
+					foreach (int index in active) degrees[index] = 0;
+					for (int i = 0; i < active.Count; i++) {
+						pause.WaitWhilePaused(token);
+						for (int j = 0; j < i; j++) {
+							if (!Connected(active[i], active[j])) continue;
+							degrees[active[i]]++;
+							degrees[active[j]]++;
+						}
+					}
+				}
+				var removed = new List<int>();
+				while (active.Count >= 2) {
+					pause.WaitWhilePaused(token);
+					int worst = 0;
+					for (int i = 1; i < active.Count; i++)
+						if (degrees[active[i]] < degrees[active[worst]]) worst = i;
+					int index = active[worst];
+					if (degrees[index] >= active.Count / 2) break;
+					removed.Add(index);
+					active.RemoveAt(worst);
+					foreach (int other in active)
+						if (Connected(index, other)) degrees[other]--;
+				}
+				return removed;
+			}
 		}
 
 		/// <summary>
@@ -1558,13 +2153,7 @@ namespace VDF.Core {
 		/// iteratively prunes members that are similar to fewer than half the group.
 		/// Pruned items are re-clustered into their own groups if they still have matches.
 		/// </summary>
-		void SplitDaisyChainGroups() {
-			// Build a fast lookup from path -> FileEntry for re-comparing pairs.
-			var dbLookup = new Dictionary<string, FileEntry>(
-				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-			foreach (FileEntry fe in DatabaseUtils.Database)
-				dbLookup[fe.Path] = fe;
-
+		void SplitDaisyChainGroups(Dictionary<string, PendingDuplicate> matches, CancellationToken token) {
 			// Group duplicates by GroupId; only process groups with 3+ members.
 			var groups = Duplicates
 				.GroupBy(d => d.GroupId)
@@ -1577,67 +2166,29 @@ namespace VDF.Core {
 			int itemsRemoved = 0;
 
 			foreach (var group in groups) {
+				pauseTokenSource.WaitWhilePaused(token);
 				var members = group.ToList();
 				int n = members.Count;
 
-				// Resolve FileEntry for each member; skip group if any entry is missing
-				// or lacks a compare snapshot (defensive — all visual duplicates stem
-				// from the snapshot-validated scan list).
+				// The merge table links only accepted paths to validated snapshots.
+				// No lookup over every non-duplicate database record is necessary.
 				var entries = new FileEntry[n];
-				bool allFound = true;
-				for (int i = 0; i < n; i++) {
-					if (!dbLookup.TryGetValue(members[i].Path, out var fe) || fe.compareGray == null) {
-						allFound = false;
-						break;
-					}
-					entries[i] = fe;
-				}
-				if (!allFound) continue;
+				for (int i = 0; i < n; i++)
+					entries[i] = matches[members[i].Path].Entry;
 
-				// Build pairwise similarity matrix.
-				var similar = new bool[n, n];
+				var graph = new SimilarityGraph(n);
 				for (int i = 0; i < n; i++) {
-					similar[i, i] = true;
+					pauseTokenSource.WaitWhilePaused(token);
 					for (int j = i + 1; j < n; j++) {
-						bool isSimilar = CheckIfDuplicate(entries[i], null, null, entries[j], out _);
-						similar[i, j] = isSimilar;
-						similar[j, i] = isSimilar;
+						if ((j & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+						if (!IsPairBlacklisted(entries[i].Path, entries[j].Path) &&
+							CheckIfDuplicate(entries[i], null, null, entries[j], out _))
+							graph.Connect(i, j);
 					}
 				}
 
-				// Iterative pruning: remove the least-connected member until every
-				// remaining member is similar to at least half of the other members.
 				var active = new List<int>(Enumerable.Range(0, n));
-				var pruned = new List<int>();
-
-				bool changed = true;
-				while (changed && active.Count >= 2) {
-					changed = false;
-					int worstIdx = -1;
-					int worstConnections = int.MaxValue;
-
-					for (int ai = 0; ai < active.Count; ai++) {
-						int idx = active[ai];
-						int connections = 0;
-						for (int aj = 0; aj < active.Count; aj++) {
-							if (ai != aj && similar[idx, active[aj]])
-								connections++;
-						}
-						if (connections < worstConnections) {
-							worstConnections = connections;
-							worstIdx = ai;
-						}
-					}
-
-					// Prune if the least-connected member is similar to fewer than half.
-					int requiredConnections = (active.Count - 1 + 1) / 2; // ceiling of (count-1)/2
-					if (worstConnections < requiredConnections) {
-						pruned.Add(active[worstIdx]);
-						active.RemoveAt(worstIdx);
-						changed = true;
-					}
-				}
-
+				var pruned = graph.Prune(active, false, pauseTokenSource, token);
 				if (pruned.Count == 0) continue;
 
 				groupsSplit++;
@@ -1667,10 +2218,11 @@ namespace VDF.Core {
 					queue.Enqueue(seed);
 					visited.Add(seed);
 					while (queue.Count > 0) {
+						pauseTokenSource.WaitWhilePaused(token);
 						int cur = queue.Dequeue();
 						component.Add(cur);
 						foreach (int other in pruned) {
-							if (!visited.Contains(other) && similar[cur, other]) {
+							if (!visited.Contains(other) && graph.Connected(cur, other)) {
 								visited.Add(other);
 								queue.Enqueue(other);
 							}
@@ -1680,32 +2232,10 @@ namespace VDF.Core {
 					if (component.Count >= 2) {
 						// Recursively validate this sub-group too: apply the same
 						// majority-pruning before accepting it.
-						var subActive = new List<int>(component);
-						bool subChanged = true;
-						while (subChanged && subActive.Count >= 2) {
-							subChanged = false;
-							int subWorstIdx = -1;
-							int subWorstConn = int.MaxValue;
-							for (int ai = 0; ai < subActive.Count; ai++) {
-								int idx = subActive[ai];
-								int conn = 0;
-								for (int aj = 0; aj < subActive.Count; aj++) {
-									if (ai != aj && similar[idx, subActive[aj]])
-										conn++;
-								}
-								if (conn < subWorstConn) {
-									subWorstConn = conn;
-									subWorstIdx = ai;
-								}
-							}
-							int subRequired = (subActive.Count - 1 + 1) / 2;
-							if (subWorstConn < subRequired) {
-								// Remove this item entirely — it doesn't fit anywhere.
-								Duplicates.Remove(members[subActive[subWorstIdx]]);
-								itemsRemoved++;
-								subActive.RemoveAt(subWorstIdx);
-								subChanged = true;
-							}
+						var subActive = component;
+						foreach (int removed in graph.Prune(subActive, true, pauseTokenSource, token)) {
+							Duplicates.Remove(members[removed]);
+							itemsRemoved++;
 						}
 
 						if (subActive.Count >= 2) {
@@ -1732,6 +2262,38 @@ namespace VDF.Core {
 				Logger.Instance.Info($"Daisy-chain validation: split {groupsSplit} group(s), removed {itemsRemoved} singleton item(s)");
 		}
 
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		bool IsPairBlacklisted(string firstPath, string secondPath) =>
+			RetentionVariantPairFilter.ShouldKeepBoth(firstPath, secondPath) ||
+			PairBlacklist.Count > 0 && PairBlacklist.Contains(new PathPair(firstPath, secondPath));
+
+		void ApplyPairBlacklistToGroups() {
+			if (Duplicates.Count == 0) return;
+			if (PairBlacklist.Count == 0 &&
+				!Duplicates.Any(item => RetentionVariantPairFilter.IsMarkedVariantPath(item.Path))) return;
+			var rebuilt = new HashSet<DuplicateItem>();
+			int splitGroups = 0;
+			foreach (var group in Duplicates.GroupBy(item => item.GroupId)) {
+				var members = group.ToList();
+				var compatible = PairBlacklistFilter.ComputeCompatibleGroups(
+					members.Select(item => item.Path).ToList(), PairBlacklist);
+				bool unchanged = compatible.Count == 1 && compatible[0].Count == members.Count;
+				if (unchanged) {
+					rebuilt.UnionWith(members);
+					continue;
+				}
+				splitGroups++;
+				foreach (var subgroup in compatible.Where(subgroup => subgroup.Count >= 2)) {
+					var subgroupId = Guid.NewGuid();
+					foreach (int index in subgroup)
+						rebuilt.Add(members[index].CloneForGroup(subgroupId));
+				}
+			}
+			Duplicates = rebuilt;
+			if (splitGroups > 0)
+				Logger.Instance.Info($"Pair exclusions: split {splitGroups} group(s) into conflict-free compatible subgroups");
+		}
+
 		void LogGroupStatistics() {
 			var groupSizes = Duplicates
 				.GroupBy(d => d.GroupId)
@@ -1748,7 +2310,7 @@ namespace VDF.Core {
 				$"groups with >5 items: {groupsOver5}, >10 items: {groupsOver10}");
 		}
 
-		public async void CleanupDatabase() {
+		public async Task CleanupDatabase() {
 			await Task.Run(() => {
 				DatabaseUtils.CleanupDatabase();
 			});
@@ -1766,7 +2328,11 @@ namespace VDF.Core {
 		/// <param name="position">Seek position (ignored for images).</param>
 		/// <param name="maxWidth">Target width in pixels. 0 = original resolution.</param>
 		/// <returns>JPEG bytes, or null on failure.</returns>
-		public static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth = 0, int jpegQuality = 0) {
+		public static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth = 0, int jpegQuality = 0) =>
+			ExtractThumbnailJpeg(filePath, position, maxWidth, jpegQuality, CancellationToken.None);
+
+		internal static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth, int jpegQuality, CancellationToken token) {
+			token.ThrowIfCancellationRequested();
 			if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
 
 			bool isImage = IsImageExtension(Path.GetExtension(filePath));
@@ -1778,18 +2344,11 @@ namespace VDF.Core {
 				MaxWidth = maxWidth,
 				JpegQuality = jpegQuality,
 				SoftwareDecodeOnly = isImage,
-			}, false);
+			}, false, token);
 		}
 
-		static bool IsImageExtension(string ext) =>
-			ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".png", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".gif", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".webp", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase) ||
-			ext.Equals(".tif", StringComparison.OrdinalIgnoreCase);
+		internal static bool IsImageExtension(string ext) =>
+			FileUtils.ImageExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase);
 
 		/// <summary>
 		/// Whether an item should be (re)processed for thumbnails. Items with no thumbnails
@@ -1799,8 +2358,11 @@ namespace VDF.Core {
 		/// the user is trying to recover (issue #748).
 		/// </summary>
 		internal static bool ShouldRetryThumbnails(DuplicateItem item, byte[]? placeholder, int requiredWidth = 0) {
-			if (item.ImageList == null || item.ImageList.Count == 0) return true;
-			if (placeholder != null && item.ImageList.Count == 1 && ReferenceEquals(item.ImageList[0], placeholder)) return true;
+			if (item.HasPackedThumbnail != null && !item.HasPackedThumbnail()) return true;
+			if (item.ImageList == null || item.ImageList.Count == 0) {
+				if (item.HasPackedThumbnail == null) return true;
+			}
+			else if (placeholder != null && item.ImageList.Count == 1 && ReferenceEquals(item.ImageList[0], placeholder)) return true;
 			// Explicit reloads also refresh thumbnails extracted at a smaller width than
 			// the current setting (issue #777). Width 0 = unknown (older backups) — those
 			// stay as-is rather than forcing a re-extract of everything.
@@ -1823,174 +2385,146 @@ namespace VDF.Core {
 			}
 		}
 
-		public async Task RetrieveThumbnailsForItems(IEnumerable<DuplicateItem> items) {
-			// Explicit reloads also refresh thumbnails whose extraction width is below the
-			// current setting (issue #777); the automatic post-scan pass does not.
-			int requiredWidth = Settings.ThumbnailMaxWidth > 0 ? Settings.ThumbnailMaxWidth : 100;
-			var dupList = items.Where(d => ShouldRetryThumbnails(d, NoThumbnailImage, requiredWidth)).ToList();
-			if (dupList.Count == 0) {
-				Logger.Instance.Info("Explicit thumbnail retry: nothing to do (all selected items already have up-to-date thumbnails).");
-				return;
-			}
-			EnsureThumbnailPositions();
-			Logger.Instance.Info($"Explicit thumbnail retry: starting for {dupList.Count} item(s).");
-			int loaded = 0, placeholders = 0, skippedMissing = 0;
-			try {
-				await Parallel.ForEachAsync(dupList, new ParallelOptions { MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, (entry, cancellationToken) => {
-					List<byte[]>? list = null;
-					bool needsThumbnails = !Settings.IncludeNonExistingFiles || File.Exists(entry.Path);
-					List<TimeSpan>? timeStamps = null;
-					int maxDim = Settings.ThumbnailMaxWidth > 0 ? Settings.ThumbnailMaxWidth : 100;
+		readonly SemaphoreSlim thumbnailPass = new(1, 1);
+		readonly object thumbnailGate = new();
+		CancellationTokenSource thumbnailSession = new();
 
-					if (!needsThumbnails) {
-						Interlocked.Increment(ref skippedMissing);
-					}
-					else if (entry.IsImage) {
-						timeStamps = new(0);
-						list = new List<byte[]>(1);
-						var b = ExtractThumbnailJpeg(entry.Path, TimeSpan.Zero, maxDim);
-						if (b == null || b.Length == 0) {
-							Logger.Instance.Info($"Failed loading image from file: '{entry.Path}'.");
-							return ValueTask.CompletedTask;
-						}
-						list.Add(b);
-						entry.ThumbnailWidth = maxDim;
-						Interlocked.Increment(ref loaded);
-					}
-					else {
-						list = new List<byte[]>(positionList.Count);
-						timeStamps = new List<TimeSpan>(positionList.Count);
-						int failedPositions = 0;
-						for (int j = 0; j < positionList.Count; j++) {
-							var timestamp = TimeSpan.FromSeconds(entry.Duration.TotalSeconds * positionList[j]);
-							var b = FfmpegEngine.ExtractThumbnailJpeg(entry.Path, timestamp, maxDim, Settings.ExtendedFFToolsLogging);
-							if (b == null || b.Length == 0) {
-								failedPositions++;
-								Logger.Instance.Info($"Failed extracting thumbnail at {timestamp} for '{entry.Path}', skipping that position.");
-								continue;
-							}
-							list.Add(b);
-							timeStamps.Add(timestamp);
-						}
-						if (list.Count == 0 && NoThumbnailImage != null) {
-							list.Add(NoThumbnailImage);
-							timeStamps.Add(TimeSpan.Zero);
-							entry.ThumbnailWidth = 0;
-							Logger.Instance.Info($"Using placeholder for '{entry.Path}' — all {positionList.Count} sample position(s) failed.");
-							Interlocked.Increment(ref placeholders);
-						}
-						else if (list.Count > 0 && failedPositions > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Logger.Instance.Info($"Loaded {list.Count}/{positionList.Count} thumbnail(s) for '{entry.Path}' ({failedPositions} position(s) failed).");
-							Interlocked.Increment(ref loaded);
-						}
-						else if (list.Count > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Interlocked.Increment(ref loaded);
-						}
-					}
-					Debug.Assert(timeStamps != null);
-					entry.SetThumbnails(list ?? (NoThumbnailImage != null ? new() { NoThumbnailImage } : new()), timeStamps!);
-
-					return ValueTask.CompletedTask;
-				});
+		// Cancel and drain both automatic and explicit jobs before a GUI provider switch.
+		// Canceled jobs never publish completion or trigger a backup for a newer scan.
+		internal async Task CancelThumbnailWorkAsync() {
+			CancellationTokenSource prior;
+			lock (thumbnailGate) {
+				prior = thumbnailSession;
+				thumbnailSession = new();
 			}
-			catch (OperationCanceledException) { }
-			Logger.Instance.Info($"Explicit thumbnail retry complete: {loaded} fully loaded, {placeholders} placeholder, {skippedMissing} skipped (missing on disk).");
+			prior.Cancel();
+			await thumbnailPass.WaitAsync();
+			thumbnailPass.Release();
+			prior.Dispose();
 		}
+
+		public Task RetrieveThumbnailsForItems(IEnumerable<DuplicateItem> items) =>
+			RetrieveThumbnailsForItems(items, CancellationToken.None);
+
+		internal Task RetrieveThumbnailsForItems(IEnumerable<DuplicateItem> items, CancellationToken cancellationToken) =>
+			RunThumbnailPassAsync(items, automatic: false, cancellationToken);
+
 		public async void RetrieveThumbnails() {
-			var dupList = Duplicates.Where(d => ShouldRetryThumbnails(d, NoThumbnailImage)).ToList();
-			int total = dupList.Count;
-			int done = 0;
-			int lastNotified = 0;
-			int loaded = 0, placeholders = 0, skippedMissing = 0;
-			Logger.Instance.Info($"Thumbnail loading: starting for {total} item(s).");
-
-			var totalSw = Stopwatch.StartNew();
-			var sw = Stopwatch.StartNew();
-			try {
-				await Parallel.ForEachAsync(dupList, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = Settings.MaxDegreeOfParallelism }, (entry, cancellationToken) => {
-					List<byte[]>? list = null;
-					bool needsThumbnails = !Settings.IncludeNonExistingFiles || File.Exists(entry.Path);
-					List<TimeSpan>? timeStamps = null;
-
-					int current = Interlocked.Increment(ref done);
-					if (sw.ElapsedMilliseconds > 300)
-						if (Interlocked.Exchange(ref lastNotified, current) < current) {
-							sw.Restart(); // only this thread resets the stopwatch
-							ThumbnailProgress?.Invoke(current, total);
-						}
-
-					int maxDim = Settings.ThumbnailMaxWidth > 0 ? Settings.ThumbnailMaxWidth : 100;
-
-					if (!needsThumbnails) {
-						Interlocked.Increment(ref skippedMissing);
-					}
-					else if (entry.IsImage) {
-						//For images it doesn't make sense to load the actual image more than once
-						timeStamps = new(0);
-						list = new List<byte[]>(1);
-						var b = ExtractThumbnailJpeg(entry.Path, TimeSpan.Zero, maxDim);
-						if (b == null || b.Length == 0) {
-							Logger.Instance.Info($"Failed loading image from file: '{entry.Path}'.");
-							return ValueTask.CompletedTask;
-						}
-						list.Add(b);
-						entry.ThumbnailWidth = maxDim;
-						Interlocked.Increment(ref loaded);
-					}
-					else {
-						list = new List<byte[]>(positionList.Count);
-						timeStamps = new List<TimeSpan>(positionList.Count);
-						int failedPositions = 0;
-						for (int j = 0; j < positionList.Count; j++) {
-							var timestamp = TimeSpan.FromSeconds(entry.Duration.TotalSeconds * positionList[j]);
-							var b = FfmpegEngine.ExtractThumbnailJpeg(entry.Path, timestamp, maxDim, Settings.ExtendedFFToolsLogging);
-							if (b == null || b.Length == 0) {
-								failedPositions++;
-								Logger.Instance.Info($"Failed extracting thumbnail at {timestamp} for '{entry.Path}', skipping that position.");
-								continue;
-							}
-							list.Add(b);
-							timeStamps.Add(timestamp);
-						}
-						if (list.Count == 0 && NoThumbnailImage != null) {
-							list.Add(NoThumbnailImage);
-							timeStamps.Add(TimeSpan.Zero);
-							entry.ThumbnailWidth = 0;
-							Logger.Instance.Info($"Using placeholder for '{entry.Path}' — all {positionList.Count} sample position(s) failed.");
-							Interlocked.Increment(ref placeholders);
-						}
-						else if (list.Count > 0 && failedPositions > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Logger.Instance.Info($"Loaded {list.Count}/{positionList.Count} thumbnail(s) for '{entry.Path}' ({failedPositions} position(s) failed).");
-							Interlocked.Increment(ref loaded);
-						}
-						else if (list.Count > 0) {
-							entry.ThumbnailWidth = maxDim;
-							Interlocked.Increment(ref loaded);
-						}
-					}
-					Debug.Assert(timeStamps != null);
-					entry.SetThumbnails(list ?? (NoThumbnailImage != null ? new() { NoThumbnailImage } : new()), timeStamps!);
-
-					return ValueTask.CompletedTask;
-				});
-			}
+			try { await RunThumbnailPassAsync(Duplicates, automatic: true, cancelationTokenSource.Token); }
 			catch (OperationCanceledException) { }
-			Logger.Instance.Info($"Thumbnail loading complete: {loaded} fully loaded, {placeholders} placeholder, {skippedMissing} skipped (missing on disk) in {totalSw.Elapsed.TotalSeconds:F1}s.");
-			ThumbnailsRetrieved?.Invoke(this, new EventArgs());
+			catch (Exception ex) { Logger.Instance.Info($"Thumbnail loading failed: {ex.Message}"); }
 		}
 
-		static bool GetGrayBytesFromImage(FileEntry imageFile, bool useExifIfAvailable, bool extendedLogging) {
+		async Task RunThumbnailPassAsync(IEnumerable<DuplicateItem> items, bool automatic, CancellationToken cancellationToken) {
+			cancellationToken.ThrowIfCancellationRequested();
+			var snapshot = items.ToArray();
+			EnsureThumbnailPositions();
+			var positions = positionList.ToArray();
+			int width = Settings.ThumbnailMaxWidth > 0 ? Settings.ThumbnailMaxWidth : 100;
+			bool checkPath = Settings.IncludeNonExistingFiles;
+			bool extendedLogging = Settings.ExtendedFFToolsLogging;
+			int parallelism = Settings.MaxDegreeOfParallelism == -1 ? Math.Min(4, Environment.ProcessorCount) : Settings.MaxDegreeOfParallelism;
+			CancellationTokenSource linked;
+			lock (thumbnailGate)
+				linked = CancellationTokenSource.CreateLinkedTokenSource(thumbnailSession.Token, cancellationToken);
+			using (linked) {
+				var token = linked.Token;
+				try {
+					await thumbnailPass.WaitAsync(token);
+					try {
+						var timer = Stopwatch.StartNew();
+						int loaded = 0, placeholders = 0, skippedMissing = 0, done = 0;
+						long lastProgress = 0;
+						// Batch duplicate paths together. Release each file's JPEGs as soon as
+						// its consumers finish instead of holding the whole pass in a dictionary.
+						var groups = await Task.Run(() => snapshot.Where(item => {
+							token.ThrowIfCancellationRequested();
+							return ShouldRetryThumbnails(item, NoThumbnailImage, automatic ? 0 : width);
+						}).GroupBy(item => item.Path, PathComparer.ForCurrentPlatform).ToArray(), token);
+						int total = groups.Sum(g => g.Count());
+						Logger.Instance.Info($"Thumbnail loading: starting for {total} item(s), {groups.Length} distinct paths.");
+						await Parallel.ForEachAsync(groups, new ParallelOptions {
+							CancellationToken = token, MaxDegreeOfParallelism = parallelism
+						}, (group, workerToken) => {
+							foreach (var copies in group.GroupBy(item => (item.IsImage, item.Duration))) {
+								workerToken.ThrowIfCancellationRequested();
+								var entry = copies.First();
+								var images = new List<byte[]>();
+								var stamps = new List<TimeSpan>();
+								bool missing = checkPath && !File.Exists(entry.Path);
+								if (missing)
+									Interlocked.Add(ref skippedMissing, copies.Count());
+								else if (entry.IsImage) {
+									var image = ExtractThumbnailJpeg(entry.Path, TimeSpan.Zero, width, 0, workerToken);
+									if (image is not { Length: > 0 }) {
+										Logger.Instance.Info($"Failed loading image from file: '{entry.Path}'.");
+										continue;
+									}
+									images.Add(image);
+								}
+								else {
+									var times = Array.ConvertAll(positions, p => TimeSpan.FromSeconds(entry.Duration.TotalSeconds * p));
+									var batch = entry.CanBatchPreview
+										? FfmpegEngine.TryVideoBatch(entry.Path, times, false, width, workerToken)
+										: null;
+									for (int j = 0; j < times.Length; j++) {
+										workerToken.ThrowIfCancellationRequested();
+										var image = batch?[j] ?? FfmpegEngine.ExtractThumbnailJpeg(entry.Path, times[j], width,
+											extendedLogging, cancellationToken: workerToken);
+										if (image is not { Length: > 0 }) {
+											Logger.Instance.Info($"Failed extracting thumbnail at {times[j]} for '{entry.Path}', skipping that position.");
+											continue;
+										}
+										images.Add(image);
+										stamps.Add(times[j]);
+									}
+								}
+								int actualWidth = images.Count == 0 ? 0 : width;
+								if (actualWidth != 0) Interlocked.Add(ref loaded, copies.Count());
+								else if (NoThumbnailImage != null) {
+									images.Add(NoThumbnailImage);
+									stamps.Add(TimeSpan.Zero);
+									Interlocked.Add(ref placeholders, copies.Count());
+								}
+								foreach (var copy in copies) {
+									workerToken.ThrowIfCancellationRequested();
+									copy.ThumbnailWidth = actualWidth;
+									copy.SetThumbnails(new(images), new(stamps), workerToken);
+								}
+							}
+							int current = Interlocked.Add(ref done, group.Count());
+							long now = timer.ElapsedMilliseconds, previous = Volatile.Read(ref lastProgress);
+							if (automatic && (current == total || now - previous >= 300) &&
+								Interlocked.CompareExchange(ref lastProgress, now, previous) == previous)
+								ThumbnailProgress?.Invoke(current, total);
+							return ValueTask.CompletedTask;
+						});
+						token.ThrowIfCancellationRequested();
+						Logger.Instance.Info($"Thumbnail loading complete: {loaded} loaded, {placeholders} placeholder, {skippedMissing} skipped (missing on disk) in {timer.Elapsed.TotalSeconds:F1}s.");
+						if (automatic) ThumbnailsRetrieved?.Invoke(this, EventArgs.Empty);
+					}
+					finally { thumbnailPass.Release(); }
+				}
+				catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && token.IsCancellationRequested) { }
+			}
+		}
+		static bool GetGrayBytesFromImage(
+			FileEntry imageFile,
+			bool useExifIfAvailable,
+			bool extendedLogging,
+			CancellationToken cancellationToken = default) {
 			try {
+				cancellationToken.ThrowIfCancellationRequested();
 				// Decode through FFmpeg — the same pipeline videos use — so image and video
 				// gray bytes share identical grayscale conversion and scaling.
 				byte[]? grayBytes;
 				int width, height;
-				if (!FfmpegEngine.TryGetImageInfoAndGrayBytes(imageFile.Path, out grayBytes, out width, out height, extendedLogging)) {
+				if (!FfmpegEngine.TryGetImageInfoAndGrayBytes(
+					imageFile.Path, out grayBytes, out width, out height,
+					extendedLogging, cancellationToken)) {
 					// CLI fallback: dimensions via ffprobe, gray bytes via an FFmpeg process.
-					MediaInfo? info = FFProbeEngine.GetMediaInfo(imageFile.Path, extendedLogging);
+					MediaInfo? info = FFProbeEngine.GetMediaInfo(
+						imageFile.Path, extendedLogging, cancellationToken);
 					var stream = info?.Streams?.FirstOrDefault(s => s.Width > 0 && s.Height > 0);
 					width = stream?.Width ?? 0;
 					height = stream?.Height ?? 0;
@@ -1999,7 +2533,7 @@ namespace VDF.Core {
 						Position = TimeSpan.Zero,
 						GrayScale = 1,
 						SoftwareDecodeOnly = true,
-					}, extendedLogging);
+					}, extendedLogging, cancellationToken);
 				}
 
 				if (grayBytes == null) {
@@ -2023,7 +2557,8 @@ namespace VDF.Core {
 						string ext = Path.GetExtension(imageFile.Path);
 						if (ext.Equals(".heic", StringComparison.OrdinalIgnoreCase) ||
 							ext.Equals(".heif", StringComparison.OrdinalIgnoreCase)) {
-							var creationTime = FFProbeEngine.GetCreationTime(imageFile.Path);
+							var creationTime = FFProbeEngine.GetCreationTime(
+								imageFile.Path, cancellationToken);
 							if (creationTime.HasValue)
 								imageFile.DateCreated = creationTime.Value;
 						}
@@ -2036,8 +2571,12 @@ namespace VDF.Core {
 					return false;
 				}
 
-				imageFile.grayBytes.Add(0, grayBytes);
+				lock (DatabaseUtils.SyncRoot)
+					imageFile.grayBytes.Add(0, grayBytes);
 				return true;
+			}
+			catch (OperationCanceledException) {
+				throw;
 			}
 			catch (Exception ex) {
 				Logger.Instance.Info(

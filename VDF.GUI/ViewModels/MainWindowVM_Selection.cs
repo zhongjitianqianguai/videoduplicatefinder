@@ -45,7 +45,20 @@ namespace VDF.GUI.ViewModels {
 			return selected.Count > 1 ? selected : Duplicates.ToList();
 		}
 
-		public ReactiveCommand<Unit, Unit> OpenCustomSelectionCommand => ReactiveCommand.Create(() => {
+		// Automatic selectors must keep a physical file if any overlapping row
+		// retains it. Manual checkbox/full-group selection remains unchanged.
+		void PreserveAutomaticKeepers() => PreserveAutomaticKeepers(Duplicates);
+
+		internal static void PreserveAutomaticKeepers(IEnumerable<DuplicateItemVM> source) {
+			var rows = source.ToList();
+			var keptPaths = rows.Where(row => !row.Checked)
+				.Select(row => row.ItemInfo.Path).ToHashSet(PathComparer.ForCurrentPlatform);
+			foreach (var row in rows)
+				if (keptPaths.Contains(row.ItemInfo.Path)) row.Checked = false;
+		}
+
+		public ReactiveCommand<Unit, Unit> OpenCustomSelectionCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await MaterializeIndexedResultsAsync()) return;
 			CustomSelectionView dlg = new(string.Empty);
 			dlg.Show(ApplicationHelpers.MainWindow);
 		});
@@ -84,6 +97,7 @@ namespace VDF.GUI.ViewModels {
 				return;
 			}
 
+			if (!await MaterializeIndexedResultsAsync()) return;
 			var groups = ScopedDuplicates()
 							.Where(d => d.IsVisibleInFilter)
 							.GroupBy(d => d.ItemInfo.GroupId)
@@ -122,158 +136,76 @@ namespace VDF.GUI.ViewModels {
 			}
 		});
 
-		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			HashSet<Guid> blackListGroupID = new();
-			var scoped = ScopedDuplicates();
-
-			foreach (var first in scoped) {
-				if (blackListGroupID.Contains(first.ItemInfo.GroupId)) continue;
-
-				var l = scoped.Where(d => d.IsVisibleInFilter && d.EqualsFull(first) && !d.ItemInfo.Path.Equals(first.ItemInfo.Path));
-
-				var dupMods = l as DuplicateItemVM[] ?? l.ToArray();
-				if (!dupMods.Any()) continue;
-				foreach (var dup in dupMods)
-					dup.Checked = true;
-				first.Checked = false;
-				blackListGroupID.Add(first.ItemInfo.GroupId);
-			}
+		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Identical);
 		});
 
-		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalButSizeCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			HashSet<Guid> blackListGroupID = new();
-			var scoped = ScopedDuplicates();
-
-			foreach (var first in scoped) {
-				if (blackListGroupID.Contains(first.ItemInfo.GroupId)) continue;
-				var l = scoped.Where(d => d.IsVisibleInFilter && d.EqualsButQuality(first) && !d.ItemInfo.Path.Equals(first.ItemInfo.Path));
-				var dupMods = l as List<DuplicateItemVM> ?? l.ToList();
-				if (!dupMods.Any()) continue;
-				dupMods.Add(first);
-				dupMods = dupMods.OrderBy(s => s.ItemInfo.SizeLong).ToList();
-				dupMods[0].Checked = false;
-				for (int i = 1; i < dupMods.Count; i++) {
-					dupMods[i].Checked = true;
-				}
-
-				blackListGroupID.Add(first.ItemInfo.GroupId);
-			}
+		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalButSizeCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Smallest);
 		});
 
-		public ReactiveCommand<Unit, Unit> CheckOldestCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			HashSet<Guid> blackListGroupID = new();
-			var scoped = ScopedDuplicates();
-
-			foreach (var first in scoped) {
-				if (blackListGroupID.Contains(first.ItemInfo.GroupId)) continue;
-				var l = scoped.Where(d => d.IsVisibleInFilter && d.EqualsButQuality(first) && !d.ItemInfo.Path.Equals(first.ItemInfo.Path));
-				var dupMods = l as List<DuplicateItemVM> ?? l.ToList();
-				if (!dupMods.Any()) continue;
-				dupMods.Add(first);
-				dupMods = dupMods.OrderByDescending(s => s.ItemInfo.DateCreated).ToList();
-				dupMods[0].Checked = false;
-				for (int i = 1; i < dupMods.Count; i++) {
-					dupMods[i].Checked = true;
-				}
-
-				blackListGroupID.Add(first.ItemInfo.GroupId);
-			}
+		public ReactiveCommand<Unit, Unit> CheckOldestCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Oldest);
 		});
 
-		public ReactiveCommand<Unit, Unit> CheckNewestCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			HashSet<Guid> blackListGroupID = new();
-			var scoped = ScopedDuplicates();
+		public ReactiveCommand<Unit, Unit> CheckNewestCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Newest);
+		});
 
-			foreach (var first in scoped) {
-				if (blackListGroupID.Contains(first.ItemInfo.GroupId)) continue;
-				var l = scoped.Where(d => d.IsVisibleInFilter && d.EqualsButQuality(first) && !d.ItemInfo.Path.Equals(first.ItemInfo.Path));
-				var dupMods = l as List<DuplicateItemVM> ?? l.ToList();
-				if (!dupMods.Any()) continue;
-				dupMods.Add(first);
-				dupMods = dupMods.OrderBy(s => s.ItemInfo.DateCreated).ToList();
-				dupMods[0].Checked = false;
-				for (int i = 1; i < dupMods.Count; i++) {
-					dupMods[i].Checked = true;
-				}
+		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Missing);
+		});
 
-				blackListGroupID.Add(first.ItemInfo.GroupId);
-			}
+		public ReactiveCommand<Unit, Unit> ClearCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Clear);
+		});
+
+		public ReactiveCommand<Unit, Unit> InvertCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			await RunSelectionAsync(SelectionRule.Invert);
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckLowestQualityCommand => ReactiveCommand.CreateFromTask(async () => {
-			var dlg = new QualityOrderDialog();
-			var result = await dlg.ShowDialog<List<string>>(ApplicationHelpers.MainWindow);
+			var result = await new QualityOrderDialog().ShowDialog<List<string>>(ApplicationHelpers.MainWindow);
 			if (result == null || result.Count == 0) return;
 			QualityCriteriaOrder = result;
-
-			using var undoBatch = BeginSelectionUndoBatch();
-			HashSet<Guid> blackListGroupID = new();
-			var scoped = ScopedDuplicates();
-
-			foreach (var first in scoped) {
-				if (blackListGroupID.Contains(first.ItemInfo.GroupId)) continue;
-
-				var dupMods = scoped
-					.Where(d => d.IsVisibleInFilter && d.EqualsButQuality(first) && d.ItemInfo.Path != first.ItemInfo.Path)
-					.ToList();
-				if (dupMods.Count == 0) continue;
-
-				dupMods.Insert(0, first);
-
-				var keep = VDF.Core.Utils.QualityRanker.PickKeeper(
-					dupMods,
-					ResolveCriteria(QualityCriteriaOrder),
-					d => d.ItemInfo.IsImage);
-
-				keep.Checked = false;
-				for (int i = 0; i < dupMods.Count; i++)
-					if (dupMods[i].ItemInfo.Path != keep.ItemInfo.Path)
-						dupMods[i].Checked = true;
-
-				blackListGroupID.Add(first.ItemInfo.GroupId);
-			}
+			await RunSelectionAsync(SelectionRule.Quality);
 		});
 
-		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			foreach (var item in ScopedDuplicates().Where(d => d.IsVisibleInFilter))
-				if (!File.Exists(item.ItemInfo.Path))
-					item.Checked = true;
-		});
-
-		public ReactiveCommand<DuplicateItemVM, Unit> RemoveSingleItemCommand => ReactiveCommand.Create<DuplicateItemVM>(item => {
+		public ReactiveCommand<DuplicateItemVM, Unit> RemoveSingleItemCommand => ReactiveCommand.CreateFromTask<DuplicateItemVM>(async item => {
 			if (item == null) return;
+			if (indexedResults is { } session) {
+				await RemoveIndexedRowsAsync(session, [item]);
+				return;
+			}
 			Duplicates.Remove(item);
 			view?.Refresh();
 			RefreshGroupStats();
 		});
 
-		public ReactiveCommand<Unit, Unit> ClearCheckedItemsCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			foreach (var item in ScopedDuplicates().Where(d => d.IsVisibleInFilter))
-				item.Checked = false;
-		});
-
-		public ReactiveCommand<Unit, Unit> InvertCheckedItemsCommand => ReactiveCommand.Create(() => {
-			using var undoBatch = BeginSelectionUndoBatch();
-			foreach (var item in ScopedDuplicates().Where(d => d.IsVisibleInFilter))
-				item.Checked = !item.Checked;
-		});
-
-		public ReactiveCommand<Unit, Unit> DeleteHighlightedCommand => ReactiveCommand.Create(() => {
-			if (GetDataGrid.SelectedItem == null) return;
-			var selected = GetDataGrid.SelectedItems?.Cast<DuplicateItemVM>().ToList() ?? new();
-			foreach (var item in selected)
-				Duplicates.Remove(item);
+		public ReactiveCommand<Unit, Unit> DeleteHighlightedCommand => ReactiveCommand.CreateFromTask(async () => {
+			var selected = GetSelectedDuplicates();
+			if (selected.Count == 0) return;
+			if (indexedResults is { } session) {
+				await RemoveIndexedRowsAsync(session, selected);
+				return;
+			}
+			foreach (var item in selected) Duplicates.Remove(item);
 			RefreshGroupStats();
 			view?.Refresh();
 		});
 
+		async Task RemoveIndexedRowsAsync(IndexedResultsSession session, IReadOnlyList<DuplicateItemVM> rows) {
+			var removed = new HashSet<long>(session.RemovedRows);
+			foreach (var row in rows)
+				if (row.IndexedResultId > 0 && activeDuplicateItems.Contains(row)) removed.Add(row.IndexedResultId);
+			if (removed.Count == session.RemovedRows.Count) return;
+			IsBusy = true;
+			try { await QueryIndexedResultsAsync(session, false, session.Lifetime.Token, removed); }
+			finally { IsBusy = false; StartIndexedPathsIfIdle(session); }
+		}
+
 		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsWithPromptCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await MaterializeIndexedResultsAsync()) return;
 			var doDelete = CheckedItemsToDelete;
 			if (doDelete.Count == 0) {
 				await MessageBoxService.Show(App.Lang["Message.NoMatchingDuplicates"]);
@@ -282,74 +214,49 @@ namespace VDF.GUI.ViewModels {
 			MessageBoxButtons? dlgResult = await MessageBoxService.Show(App.Lang["Message.DeleteFromDiskPrompt"],
 				MessageBoxButtons.Yes | MessageBoxButtons.No | MessageBoxButtons.Cancel,
 				defaultButton: MessageBoxButtons.Cancel);
-			if (dlgResult == MessageBoxButtons.Yes)
-#pragma warning disable CS4014
-				Dispatcher.UIThread.InvokeAsync(() => {
-					DeleteInternal(fromDisk: true, toDelete: doDelete);
-				});
-			else if (dlgResult == MessageBoxButtons.No)
-				Dispatcher.UIThread.InvokeAsync(() => {
-					DeleteInternal(fromDisk: false, toDelete: doDelete);
-				});
-#pragma warning restore CS4014
+			if (dlgResult is MessageBoxButtons.Yes or MessageBoxButtons.No)
+				await DeleteInternal(fromDisk: dlgResult == MessageBoxButtons.Yes, toDelete: doDelete);
 		});
 
-		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: true);
-			});
+		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsPermanentlyCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: true, permanently: true);
-			});
+		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsPermanentlyCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: true, permanently: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> RemoveCheckedItemsFromListCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: false);
-			});
+		public ReactiveCommand<Unit, Unit> RemoveCheckedItemsFromListCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false);
 		});
 
-		public ReactiveCommand<Unit, Unit> RemoveCheckedItemsFromListAndBlacklistCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: false, blackList: true);
-			});
+		public ReactiveCommand<Unit, Unit> RemoveCheckedItemsFromListAndBlacklistCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, blackList: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: false, blackList: false, createSymbolLinksInstead: true);
-			});
+		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, createSymbolLinksInstead: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsAndBlacklistCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: false, blackList: true, createSymbolLinksInstead: true);
-			});
+		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsAndBlacklistCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, blackList: true, createSymbolLinksInstead: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> CreateHardLinksForCheckedItemsCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: false, blackList: false, createHardLinksInstead: true);
-			});
+		public ReactiveCommand<Unit, Unit> CreateHardLinksForCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, createHardLinksInstead: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> CreateHardLinksForCheckedItemsAndBlacklistCommand => ReactiveCommand.Create(() => {
-			Dispatcher.UIThread.InvokeAsync(() => {
-				DeleteInternal(fromDisk: false, blackList: true, createHardLinksInstead: true);
-			});
+		public ReactiveCommand<Unit, Unit> CreateHardLinksForCheckedItemsAndBlacklistCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, blackList: true, createHardLinksInstead: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> ExportCheckedItemsCleanupDryRunReportCommand => ReactiveCommand.CreateFromTask(async () => {
-			var toDelete = CheckedItemsToDelete;
-			if (toDelete.Count == 0) {
+			var report = await RunSelectionAsync(SelectionRule.Preview);
+			if (report == null) return;
+			if (report.Groups.Count == 0) {
 				await MessageBoxService.Show(App.Lang["Message.NoMatchingDuplicates"]);
 				return;
 			}
-
-			var report = BuildCleanupDryRunReport(toDelete);
 			var result = await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions {
 				DefaultExtension = ".json",
 				FileTypeChoices = new FilePickerFileType[] {
@@ -357,8 +264,10 @@ namespace VDF.GUI.ViewModels {
 				}
 			});
 			if (string.IsNullOrEmpty(result)) return;
-			var json = JsonSerializer.Serialize(report, GuiJsonPrettyContext.Default.CleanupDryRunReport);
-			File.WriteAllText(result, json);
+			await Task.Run(() => {
+				using var file = File.Create(result);
+				JsonSerializer.Serialize(file, report, GuiJsonPrettyContext.Default.CleanupDryRunReport);
+			});
 			await MessageBoxService.Show(App.Lang["Message.CleanupDryRunSaved"]);
 		});
 
@@ -370,6 +279,7 @@ namespace VDF.GUI.ViewModels {
 
 			if (result == null || result.Count == 0) return;
 
+			if (!await MaterializeIndexedResultsAsync()) return;
 			var selectedItems = Duplicates.Where(s => s.Checked).ToList();
 			if (selectedItems.Count == 0) return;
 
@@ -393,6 +303,7 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		public ReactiveCommand<Unit, Unit> MoveCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await EnsureConfiguredDatabase()) return;
 			var result = await Utils.PickerDialogUtils.OpenDialogPicker(
 				new FolderPickerOpenOptions() {
 					Title = App.Lang["Dialog.SelectFolder"]
@@ -400,6 +311,7 @@ namespace VDF.GUI.ViewModels {
 
 			if (result == null || result.Count == 0) return;
 
+			if (!await MaterializeIndexedResultsAsync()) return;
 			var selectedItems = Duplicates.Where(s => s.Checked).ToList();
 			if (selectedItems.Count == 0) return;
 
@@ -436,8 +348,12 @@ namespace VDF.GUI.ViewModels {
 
 		internal void RunCustomSelection(CustomSelectionData data) {
 			using var undoBatch = BeginSelectionUndoBatch();
+			ApplyCustomSelection(ScopedDuplicates(), data);
+			PreserveAutomaticKeepers();
+		}
 
-			IEnumerable<DuplicateItemVM> dups = ScopedDuplicates().Where(x => x.IsVisibleInFilter);
+		internal static void ApplyCustomSelection(IEnumerable<DuplicateItemVM> source, CustomSelectionData data) {
+			IEnumerable<DuplicateItemVM> dups = source.Where(x => x.IsVisibleInFilter);
 			if (data.IgnoreGroupsWithCheckedItems) {
 				HashSet<Guid> blackList = new();
 				foreach (var first in dups.Where(x => x.Checked)) {
@@ -473,11 +389,20 @@ namespace VDF.GUI.ViewModels {
 				return true;
 			});
 
-			HashSet<Guid> blackListGroupID = new();
-			foreach (var first in dups) {
-				if (blackListGroupID.Contains(first.ItemInfo.GroupId)) continue;
-
-				var l = dups.Where(d => {
+			// Same-path overlap can span distinct groups. Retain original order
+			// when merging those candidates and keep the cross-group exception.
+			var eligible = dups.Select((row, index) => (row, index)).ToArray();
+			var byPath = eligible.ToLookup(pair => pair.row.ItemInfo.Path, StringComparer.Ordinal);
+			var groups = eligible.GroupBy(pair => pair.row.ItemInfo.GroupId);
+			// The non-identical rule writes every row outside the current group.
+			// Only the last two passes can affect the final checked values.
+			if (data.IdenticalSelection == 3) groups = groups.TakeLast(2);
+			foreach (var group in groups) {
+				var first = group.First().row;
+				var peers = data.IdenticalSelection == 3 ? eligible.AsEnumerable()
+					: group.Concat(byPath[first.ItemInfo.Path].Where(pair => pair.row.ItemInfo.GroupId != group.Key))
+						.OrderBy(pair => pair.index);
+				var l = peers.Select(pair => pair.row).Where(d => {
 					if (d.ItemInfo.Path.Equals(first.ItemInfo.Path))
 						return true;
 					switch (data.IdenticalSelection) {
@@ -494,7 +419,6 @@ namespace VDF.GUI.ViewModels {
 
 				var dupMods = l as List<DuplicateItemVM> ?? l.ToList();
 				if (dupMods.Count == 0) continue;
-				dupMods.Insert(0, first);
 				switch (data.DateTimeSelection) {
 				case 1:
 					dupMods = dupMods.OrderBy(s => s.ItemInfo.DateCreated).ToList();
@@ -507,42 +431,29 @@ namespace VDF.GUI.ViewModels {
 				for (int i = 1; i < dupMods.Count; i++) {
 					dupMods[i].Checked = true;
 				}
-				blackListGroupID.Add(first.ItemInfo.GroupId);
 			}
 		}
 
-		CleanupDryRunReport BuildCleanupDryRunReport(IReadOnlyList<DuplicateItemVM> toDelete) {
-			var itemsByGroup = toDelete.GroupBy(x => x.ItemInfo.GroupId).ToList();
-			var groups = new List<CleanupDryRunGroup>();
-
-			foreach (var group in itemsByGroup) {
-				var allGroupItems = Duplicates.Where(d => d.ItemInfo.GroupId == group.Key).ToList();
-				var keepItems = allGroupItems.Except(group).ToList();
-				long savings = group.Sum(item => item.ItemInfo.SizeLong);
-				groups.Add(new CleanupDryRunGroup {
-					GroupId = group.Key,
-					EstimatedSavingsBytes = savings,
-					Reason = App.Lang["CleanupDryRun.Reason.Manual"],
-					RemoveItems = group.Select(item => new CleanupDryRunItem {
-						Path = item.ItemInfo.Path,
-						SizeBytes = item.ItemInfo.SizeLong,
-						Resolution = item.ItemInfo.FrameSize ?? string.Empty,
-						DateCreated = item.ItemInfo.DateCreated
-					}).ToList(),
-					KeepItems = keepItems.Select(item => new CleanupDryRunItem {
-						Path = item.ItemInfo.Path,
-						SizeBytes = item.ItemInfo.SizeLong,
-						Resolution = item.ItemInfo.FrameSize ?? string.Empty,
-						DateCreated = item.ItemInfo.DateCreated
-					}).ToList()
-				});
-			}
-
-			return new CleanupDryRunReport {
-				CreatedAt = DateTime.UtcNow,
-				EstimatedTotalSavingsBytes = groups.Sum(g => g.EstimatedSavingsBytes),
-				Groups = groups
+		static void AppendPreview(CleanupDryRunReport report, List<DuplicateItemVM> all, List<DuplicateItemVM> remove,
+			string reason, HashSet<string> previewPaths) {
+			if (all.Count == 0) return;
+			static CleanupDryRunItem Describe(DuplicateItemVM row) => new() {
+				Path = row.ItemInfo.Path,
+				SizeBytes = row.ItemInfo.SizeLong,
+				Resolution = row.ItemInfo.FrameSize ?? string.Empty,
+				DateCreated = row.ItemInfo.DateCreated
 			};
+			// Match DeleteInternal: one physical deletion per selected path,
+			// counted against the first group selecting it.
+			long savings = remove.Where(item => previewPaths.Add(item.ItemInfo.Path)).Sum(CheckedSizeOf);
+			report.Groups.Add(new CleanupDryRunGroup {
+				GroupId = all[0].ItemInfo.GroupId,
+				EstimatedSavingsBytes = savings,
+				Reason = reason,
+				RemoveItems = remove.Select(Describe).ToList(),
+				KeepItems = (remove.Count == 0 ? all : all.Except(remove)).Select(Describe).ToList()
+			});
+			report.EstimatedTotalSavingsBytes = checked(report.EstimatedTotalSavingsBytes + savings);
 		}
 
 		static void UpdateExpressionHistory(string expression) {

@@ -18,16 +18,14 @@ namespace VDF.Core.Utils {
 	/// <summary>
 	/// Pure helpers for the user-managed "not a match" group blacklist. The blacklist
 	/// is a list of path-sets that the user has marked as not real duplicates; a group
-	/// from a scan is considered blacklisted if every current path in the group is
-	/// covered by some single blacklist entry.
+	/// from a scan is considered blacklisted only when its complete path set exactly
+	/// matches one legacy entry. New "not a match" decisions use pair-level storage.
 	/// </summary>
 	public static class GroupBlacklistFilter {
 		/// <summary>
 		/// Returns the set of GroupIds that are fully covered by some entry in
-		/// <paramref name="blacklist"/> (i.e. every current path in the group appears
-		/// in that blacklist entry). Subset semantics are intentional: if the user
-		/// marked {A,B,C} as not a match, a later scan finding only {A,B} as
-		/// duplicates is still treated as not a match.
+		/// <paramref name="blacklist"/>. Exact matching is intentional: a legacy entry
+		/// for {A,B,C} must never suppress a later real duplicate pair {A,B}.
 		/// </summary>
 		public static HashSet<Guid> ComputeBlacklistedGroupIds(
 			IEnumerable<(Guid GroupId, string Path)> items,
@@ -43,12 +41,11 @@ namespace VDF.Core.Utils {
 				list.Add(path);
 			}
 
-			// Manual subset check via blackListedGroup.Contains so we always defer
-			// to the blacklist set's comparer (which BlacklistStore configures with
-			// the platform's path comparer for case sensitivity).
 			var result = new HashSet<Guid>();
 			foreach (var kv in groupPaths) {
 				foreach (var blackListedGroup in blacklist) {
+					if (blackListedGroup.Count != kv.Value.Count)
+						continue;
 					bool covered = true;
 					foreach (var path in kv.Value) {
 						if (!blackListedGroup.Contains(path)) {

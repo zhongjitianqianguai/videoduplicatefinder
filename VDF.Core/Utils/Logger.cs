@@ -35,6 +35,13 @@ namespace VDF.Core.Utils {
 				File.AppendAllText(_logFilePath.Value, $"{DateTime.Now:HH:mm:ss} => {text}{Environment.NewLine}");
 			}
 		}
+		// A failed diagnostic write must not mask a persistence failure or
+		// prevent the caller from notifying observers of the final scan state.
+		internal void TryInfo(string text) {
+			try { Info(text); }
+			catch (IOException) { }
+			catch (UnauthorizedAccessException) { }
+		}
 		public void InsertSeparator(char separatorChar) {
 			LogItemAdded?.Invoke($"{Environment.NewLine}{new String(separatorChar, 150)}{Environment.NewLine}");
 		}

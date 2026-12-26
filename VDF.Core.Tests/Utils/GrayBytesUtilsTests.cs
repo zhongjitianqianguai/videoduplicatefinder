@@ -94,6 +94,39 @@ public class GrayBytesUtilsTests {
 	}
 
 	[Fact]
+	public void GradientCorrelation_UniformBrightnessShift_ReturnsOne() {
+		byte[] first = new byte[1024];
+		byte[] second = new byte[1024];
+		for (int y = 0; y < 32; y++)
+			for (int x = 0; x < 32; x++) {
+				first[y * 32 + x] = (byte)(x * 4 + y * 2);
+				second[y * 32 + x] = (byte)(first[y * 32 + x] + 10);
+			}
+
+		float correlation = GrayBytesUtils.GradientCorrelation(first, second);
+
+		Assert.Equal(1f, correlation, precision: 5);
+	}
+
+	[Fact]
+	public void GradientCorrelation_UnrelatedLowContrastPatterns_IsLow() {
+		byte[] first = new byte[1024];
+		byte[] second = new byte[1024];
+		var firstRandom = new Random(41);
+		var secondRandom = new Random(73);
+		for (int i = 0; i < first.Length; i++) {
+			first[i] = (byte)(124 + firstRandom.Next(9));
+			second[i] = (byte)(124 + secondRandom.Next(9));
+		}
+
+		float brightnessSimilarity = 1f - GrayBytesUtils.PercentageDifference(first, second);
+		float correlation = GrayBytesUtils.GradientCorrelation(first, second);
+
+		Assert.True(brightnessSimilarity > 0.98f);
+		Assert.True(correlation < 0.1f, $"Correlation {correlation} should be low");
+	}
+
+	[Fact]
 	public void FlipGrayScale_DoubleFlip_ReturnsOriginal() {
 		byte[] img = new byte[1024]; // 32x32
 		var rng = new Random(42);

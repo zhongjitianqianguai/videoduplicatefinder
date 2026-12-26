@@ -28,13 +28,17 @@ namespace VDF.Core.ViewModels {
 		public DuplicateItem() { }
 #pragma warning restore CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
 
-		public DuplicateItem(FileEntry file, float difference, Guid groupID, DuplicateFlags flags) {
+		public DuplicateItem(FileEntry file, float difference, Guid groupID, DuplicateFlags flags)
+			: this(file, difference, groupID, flags, useExifCreationDate: true) { }
+
+		internal DuplicateItem(FileEntry file, float difference, Guid groupID, DuplicateFlags flags, bool useExifCreationDate) {
 			Path = file.Path;
 			Folder = file.Folder;
 			GroupId = groupID;
 			Flags = flags;
 			if (!file.IsImage && file.mediaInfo?.Streams?.Length > 0) {
 				Duration = file.mediaInfo.Duration;
+				CanBatchPreview = FFTools.FfmpegEngine.SupportsIndependentSeeks(file.mediaInfo);
 				/*
 					Stream selection rules:
 					See: https://ffmpeg.org/ffmpeg.html#Automatic-stream-selection
@@ -84,7 +88,7 @@ namespace VDF.Core.ViewModels {
 				}
 			}
 			var fi = new FileInfo(Path);
-			DateCreated = file.DateCreated;
+			DateCreated = useExifCreationDate ? file.DateCreated : file.FileCreationTimeUtc ?? file.DateCreated;
 			SizeLong = fi.Exists ? fi.Length : -1;
 			if (file.IsImage)
 				Format = fi.Extension[1..];
@@ -171,6 +175,44 @@ namespace VDF.Core.ViewModels {
 		[JsonInclude]
 		public bool IsImage { get; set; }
 		/// <summary>
+		/// Probability (0-100) that this item is an enlarged derivative. Pairwise
+		/// detection records the lower-resolution original in <see cref="AiUpscaleSourcePath"/>;
+		/// standalone evidence records completion in <see cref="AiUpscaleDetectionCompleted"/>.
+		/// </summary>
+		[JsonInclude]
+		public int AiUpscaleProbability { get; set; }
+		[JsonInclude]
+		public string AiUpscaleSourcePath { get; set; } = string.Empty;
+		[JsonInclude]
+		public string AiUpscaleReason { get; set; } = string.Empty;
+		/// <summary>
+		/// True when this item has an independent upscale classification. This permits
+		/// a result without a known lower-resolution source, for example when an
+		/// explicit "4K enhanced" output label is present.
+		/// </summary>
+		[JsonInclude]
+		public bool AiUpscaleDetectionCompleted { get; set; }
+		[JsonInclude]
+		public bool AiUpscalePreferredOriginal { get; set; }
+		/// <summary>Persisted per-row summary loaded from review/pairs.jsonl.</summary>
+		[JsonInclude]
+		public DeepReviewDisplayKind DeepReviewKind { get; set; }
+		[JsonInclude]
+		public double? DeepReviewConfidence { get; set; }
+		[JsonInclude]
+		public int DeepReviewPairCount { get; set; }
+		[JsonInclude]
+		public string DeepReviewDetails { get; set; } = string.Empty;
+		public void ClearDeepReviewSummary() {
+			DeepReviewKind = DeepReviewDisplayKind.None;
+			DeepReviewConfidence = null;
+			DeepReviewPairCount = 0;
+			DeepReviewDetails = string.Empty;
+		}
+		[JsonIgnore]
+		public bool IsLikelyAiUpscale => AiUpscaleProbability >= 80 &&
+			(AiUpscaleDetectionCompleted || AiUpscaleSourcePath.Length > 0);
+		/// <summary>
 		/// For <see cref="DuplicateFlags.PartialClip"/> items: the time position within the
 		/// source (longer) video where this clip begins.  Zero for all other items.
 		/// </summary>
@@ -185,11 +227,42 @@ namespace VDF.Core.ViewModels {
 
 		[JsonIgnore]
 		public Action? ThumbnailsUpdated;
-		public void SetThumbnails(List<byte[]>? images, List<TimeSpan> timeSpans) {
+		[JsonIgnore] internal bool CanBatchPreview;
+		[JsonIgnore] internal Func<bool>? HasPackedThumbnail;
+		[JsonIgnore] internal CancellationToken ThumbnailCancellation;
+		/// <summary>Creates a result-row copy for a compatible group that overlaps another group.</summary>
+		public DuplicateItem CloneForGroup(Guid groupId) {
+			var clone = (DuplicateItem)MemberwiseClone();
+			clone.GroupId = groupId;
+			// A row-level summary is scoped to its former group. The caller may reapply
+			// pair evidence after reclustering, but carrying the aggregate is misleading.
+			clone.ClearDeepReviewSummary();
+			clone.ImageList = new List<byte[]>(ImageList);
+			clone.ThumbnailTimestamps = new List<TimeSpan>(ThumbnailTimestamps);
+			clone.ThumbnailsUpdated = null;
+			clone.HasPackedThumbnail = null;
+			clone.ThumbnailCancellation = default;
+			return clone;
+		}
+
+		public void SetThumbnails(List<byte[]>? images, List<TimeSpan> timeSpans) =>
+			SetThumbnails(images, timeSpans, CancellationToken.None);
+
+		internal void SetThumbnails(List<byte[]>? images, List<TimeSpan> timeSpans, CancellationToken token) {
 			if (images == null) return;
+			token.ThrowIfCancellationRequested();
+			HasPackedThumbnail = null;
 			ImageList = images;
 			ThumbnailTimestamps = timeSpans;
-			ThumbnailsUpdated?.Invoke();
+			ThumbnailCancellation = token;
+			try {
+				var callback = ThumbnailsUpdated;
+				callback?.Invoke();
+				// Retain the source frames for non-GUI consumers, placeholders and failed writes.
+				if (ThumbnailWidth > 0 && callback?.GetInvocationList().Length == 1 && HasPackedThumbnail?.Invoke() == true)
+					ImageList = [];
+			}
+			finally { ThumbnailCancellation = default; }
 		}
 
 	}

@@ -29,6 +29,7 @@ namespace VDF.Core.Utils {
 	[JsonSerializable(typeof(DatabaseWrapper))]
 	[JsonSerializable(typeof(Settings))]
 	[JsonSerializable(typeof(BlacklistStore.Envelope))]
+	[JsonSerializable(typeof(PairBlacklistStore.Envelope), TypeInfoPropertyName = "PairBlacklistStoreEnvelope")]
 	[JsonSerializable(typeof(List<HashSet<string>>))]
 	public partial class CoreJsonContext : JsonSerializerContext { }
 

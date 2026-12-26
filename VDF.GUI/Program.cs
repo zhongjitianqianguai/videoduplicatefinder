@@ -27,17 +27,28 @@ using VDF.GUI.Utils;
 
 namespace VDF.GUI {
 	class Program {
+		internal static string? StartupResultsPackage { get; private set; }
+		internal static string? StartupSettingsPath { get; private set; }
+
 		// Initialization code. Don't use any Avalonia, third-party APIs or any
 		// SynchronizationContext-reliant code before AppMain is called: things aren't initialized
 		// yet and stuff might break.
 		[STAThread]
 		public static int Main(string[] args) {
+			if (args.Length is 2 or 3 && args[0] == "--compact-exclusions")
+				return Data.ExclusionMaintenance.Run(args[1], args.Length == 3 ? int.Parse(args[2]) : 0);
+			if (args.Length == 1 && args[0] == "--result-worker")
+				return Data.ResultWorkerHost.Run();
 
 			Option<FileInfo> settingsOption = new("--settings", new[] { "-s" }) {
 				Description = "Path to a settings file to load and save."
 			};
+			Option<FileInfo> resultsOption = new("--results") {
+				Description = "Open a GUI-exported scan-results ZIP package on startup."
+			};
 			RootCommand rootCommand = new("VideoDuplicateFinder settings options");
 			rootCommand.Options.Add(settingsOption);
+			rootCommand.Options.Add(resultsOption);
 
 			// This runs ONLY when parsing succeeded and no built-in action (like --help) took over
 			rootCommand.SetAction(parseResult =>
@@ -45,6 +56,7 @@ namespace VDF.GUI {
 				if (parseResult.GetValue(settingsOption) is FileInfo parsedFile) {
 					if (parsedFile.Exists) {
 						Data.SettingsFile.SetSettingsPath(parsedFile.FullName);
+						StartupSettingsPath = parsedFile.FullName;
 						Console.Out.WriteLine($"Using custom settings file: '{parsedFile.FullName}'");
 					}
 					else {
@@ -52,8 +64,20 @@ namespace VDF.GUI {
 						Console.Error.WriteLine($"Settings file not found: '{parsedFile.FullName}'. Using default settings file.");
 					}
 				}
+				if (parseResult.GetValue(resultsOption) is FileInfo resultsFile) {
+					if (!resultsFile.Exists) {
+						ConsoleAttach.EnsureConsole();
+						Console.Error.WriteLine($"Scan-results package not found: '{resultsFile.FullName}'.");
+						return;
+					}
+					StartupResultsPackage = resultsFile.FullName;
+					VDF.Core.Utils.Logger.Instance.Info($"Opening startup scan-results package: '{StartupResultsPackage}'");
+				}
 
+				string settings = StartupSettingsPath ?? Path.Combine(VDF.Core.Utils.CoreUtils.SettingsFolder, "Settings.json");
+				using var usage = Data.ExclusionMaintenance.EnterGui(settings);
 				BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+				if (usage != null) Data.ExclusionMaintenance.Schedule(settings);
 			});
 			var parseResult = rootCommand.Parse(args);
 			// If help requested OR parse errors -> we want console output

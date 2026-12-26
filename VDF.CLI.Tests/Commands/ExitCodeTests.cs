@@ -66,6 +66,22 @@ public class ExitCodeTests {
 		}
 	}
 
+	[Fact]
+	public async Task Results_MissingInputFile_ReturnsOne() {
+		string missing = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
+		int exit = await Invoke($"results -i \"{missing}\"");
+		Assert.Equal(1, exit);
+	}
+
+	[Fact]
+	public async Task ResolveFalsePositivePairs_MissingInputFile_ReturnsOne() {
+		string missingInput = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.zip");
+		string missingPairs = Path.Combine(Path.GetTempPath(), $"vdf-missing-{Guid.NewGuid():N}.json");
+		string output = Path.Combine(Path.GetTempPath(), $"vdf-pair-filtered-{Guid.NewGuid():N}.zip");
+		int exit = await Invoke($"resolve-false-positive-pairs --input \"{missingInput}\" --output \"{output}\" --pairs-file \"{missingPairs}\"");
+		Assert.Equal(1, exit);
+	}
+
 	static Task<int> Invoke(string commandLine) {
 		var root = new RootCommand("vdf-cli");
 		root.Subcommands.Add(ScanAndCompareCommand.Build());
@@ -73,6 +89,8 @@ public class ExitCodeTests {
 		root.Subcommands.Add(CompareCommand.Build());
 		root.Subcommands.Add(MarkCommand.Build());
 		root.Subcommands.Add(DatabaseCommand.Build());
+		root.Subcommands.Add(ResultsCommand.Build());
+		root.Subcommands.Add(ResolveFalsePositivePairsCommand.Build());
 		return root.Parse(commandLine).InvokeAsync();
 	}
 }

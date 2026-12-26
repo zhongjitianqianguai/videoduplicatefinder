@@ -255,7 +255,7 @@ namespace VDF.GUI.ViewModels {
 		CancellationTokenSource? _frameExtractCts;
 		CancellationTokenSource? _loadCts;
 
-		readonly Func<Guid, bool, (Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?>? _groupNavigator;
+		readonly Func<Guid, bool, Task<(Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?>>? _groupNavigator;
 		Guid? _currentGroupId;
 		public bool CanNavigateGroups => _groupNavigator != null && _currentGroupId.HasValue;
 
@@ -269,7 +269,7 @@ namespace VDF.GUI.ViewModels {
 		public ThumbnailComparerVM(
 			List<LargeThumbnailDuplicateItem> duplicateItemVMs,
 			Guid? currentGroupId,
-			Func<Guid, bool, (Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?>? groupNavigator) {
+			Func<Guid, bool, Task<(Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?>>? groupNavigator) {
 			Items = new(duplicateItemVMs);
 			_currentGroupId = currentGroupId;
 			_groupNavigator = groupNavigator;
@@ -307,7 +307,7 @@ namespace VDF.GUI.ViewModels {
 
 		async Task SwitchGroupAsync(bool forward) {
 			if (_groupNavigator is null || _currentGroupId is null) return;
-			var result = _groupNavigator(_currentGroupId.Value, forward);
+			var result = await _groupNavigator(_currentGroupId.Value, forward);
 			if (result is null) return;
 
 			// Cancel any in-flight thumbnail / frame work for the previous group

@@ -123,6 +123,29 @@ namespace VDF.Core.Utils {
 			return (float)diff / counter / brightnessScalePerPixel;
 		}
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		// A partial sum of absolute differences is a lower bound for the
+		// complete sum. Normalize against the FULL frame and reject strictly
+		// above the limit only. Matches still return the exact original score.
+		internal static float BoundedImageDifference(byte[] first, byte[] second, float limit) {
+			if (!Avx2.IsSupported || first.Length != GrayByteValueLength || second.Length != GrayByteValueLength)
+				return PercentageDifference(first, second);
+
+			ref byte a = ref MemoryMarshal.GetArrayDataReference(first);
+			ref byte b = ref MemoryMarshal.GetArrayDataReference(second);
+			var sum = Vector256<ulong>.Zero;
+			const int prefix = GrayByteValueLength / 4;
+			for (int i = 0; i < prefix; i += Vector256<byte>.Count)
+				sum += Avx2.SumAbsoluteDifferences(Vector256.LoadUnsafe(ref a, (nuint)i),
+					Vector256.LoadUnsafe(ref b, (nuint)i)).AsUInt64();
+			float lowerBound = (float)Vector256.Sum(sum) / GrayByteValueLength / brightnessScalePerPixel;
+			if (lowerBound > limit) return lowerBound;
+			for (int i = prefix; i < GrayByteValueLength; i += Vector256<byte>.Count)
+				sum += Avx2.SumAbsoluteDifferences(Vector256.LoadUnsafe(ref a, (nuint)i),
+					Vector256.LoadUnsafe(ref b, (nuint)i)).AsUInt64();
+			return (float)Vector256.Sum(sum) / GrayByteValueLength / brightnessScalePerPixel;
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static unsafe float PercentageDifference(byte[] img1, byte[] img2) {
 			Debug.Assert(img1.Length == img2.Length, "Images must be of the same size");
 			long diff = 0;
@@ -153,6 +176,53 @@ namespace VDF.Core.Utils {
 					diff += Math.Abs(img1[i] - img2[i]);
 			}
 			return (float)diff / img1.Length / brightnessScalePerPixel;
+		}
+
+		/// <summary>
+		/// Pearson correlation of horizontal and vertical luminance gradients. Unlike
+		/// average pixel difference, this measures whether edges occupy the same places,
+		/// while remaining insensitive to a uniform brightness shift.
+		/// </summary>
+		public static float GradientCorrelation(byte[] img1, byte[] img2) {
+			if (img1.Length != img2.Length || img1.Length == 0)
+				return float.NaN;
+			if (img1.AsSpan().SequenceEqual(img2))
+				return 1f;
+			int side = (int)Math.Sqrt(img1.Length);
+			if (side * side != img1.Length || side < 2)
+				return float.NaN;
+
+			double sumA = 0d;
+			double sumB = 0d;
+			double sumAA = 0d;
+			double sumBB = 0d;
+			double sumAB = 0d;
+			int count = 0;
+			for (int y = 0; y < side; y++) {
+				int row = y * side;
+				for (int x = 0; x < side - 1; x++)
+					Accumulate(img1[row + x + 1] - img1[row + x], img2[row + x + 1] - img2[row + x]);
+			}
+			for (int y = 0; y < side - 1; y++) {
+				int row = y * side;
+				for (int x = 0; x < side; x++)
+					Accumulate(img1[row + side + x] - img1[row + x], img2[row + side + x] - img2[row + x]);
+			}
+
+			double numerator = count * sumAB - sumA * sumB;
+			double varianceA = count * sumAA - sumA * sumA;
+			double varianceB = count * sumBB - sumB * sumB;
+			double denominator = Math.Sqrt(Math.Max(0d, varianceA) * Math.Max(0d, varianceB));
+			return denominator > 0d ? (float)(numerator / denominator) : 0f;
+
+			void Accumulate(int a, int b) {
+				sumA += a;
+				sumB += b;
+				sumAA += (double)a * a;
+				sumBB += (double)b * b;
+				sumAB += (double)a * b;
+				count++;
+			}
 		}
 
 		static readonly byte[] shuffle16 =

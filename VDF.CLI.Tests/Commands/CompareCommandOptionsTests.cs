@@ -60,4 +60,43 @@ public class CompareCommandOptionsTests {
 
 		Assert.Equal(-1, settings.MaxDegreeOfParallelism);
 	}
+
+	[Fact]
+	public void ApplyToSettings_WithoutSettingsFile_PreservesCliDefaults() {
+		var parse = CompareCommand.Build().Parse([]);
+		var settings = ScanRunner.LoadOrCreateSettings(parse.GetValue(SharedOptions.SettingsFile));
+
+		SharedOptions.ApplyToSettings(settings, parse);
+
+		Assert.False(settings.IncludeImages);
+		Assert.Equal(1, settings.MaxDegreeOfParallelism);
+	}
+
+	[Fact]
+	public void ApplyToSettings_ExistingSettings_OnlyExplicitRegisteredOptionsOverride() {
+		string path = Path.Combine(Path.GetTempPath(), $"vdf-cli-settings-{Guid.NewGuid():N}.json");
+		try {
+			File.WriteAllText(path, """
+			{
+			  "IncludeImages": true,
+			  "IncludeSubDirectories": false,
+			  "EnablePartialClipDetection": true,
+			  "MaxDegreeOfParallelism": 9
+			}
+			""");
+			var parse = CompareCommand.Build().Parse(["--settings", path, "--include-images", "false"]);
+			Assert.Empty(parse.Errors);
+			var settings = ScanRunner.LoadOrCreateSettings(parse.GetValue(SharedOptions.SettingsFile));
+
+			SharedOptions.ApplyToSettings(settings, parse);
+
+			Assert.False(settings.IncludeImages);
+			Assert.False(settings.IncludeSubDirectories);
+			Assert.True(settings.EnablePartialClipDetection);
+			Assert.Equal(9, settings.MaxDegreeOfParallelism);
+		}
+		finally {
+			if (File.Exists(path)) File.Delete(path);
+		}
+	}
 }

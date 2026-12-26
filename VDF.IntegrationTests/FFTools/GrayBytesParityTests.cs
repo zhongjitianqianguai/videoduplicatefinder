@@ -15,8 +15,10 @@
 //
 
 using VDF.Core.FFTools;
+using VDF.Core;
 using VDF.Core.Utils;
 using VDF.IntegrationTests.Fixtures;
+using System.Diagnostics;
 
 namespace VDF.IntegrationTests.FFTools;
 
@@ -103,4 +105,69 @@ public class GrayBytesParityTests {
 		Assert.NotNull(run2);
 		Assert.Equal(run1, run2);
 	}
+
+	[SkippableFact]
+	public void GetGrayBytesFromVideo_BrightCacheAndNewBlackFrame_RemainsUsable() {
+		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
+		using var guard = new FfmpegStaticStateGuard();
+		FfmpegEngine.UseNativeBinding = false;
+		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.none;
+		string blackClip = GenerateBlackClip();
+		var entry = CreateEntry(blackClip);
+		byte[] brightFrame = Enumerable.Repeat((byte)128, 32 * 32).ToArray();
+		entry.grayBytes.Add(0.5d, brightFrame);
+		entry.PHashes.Add(0.5d, null);
+		List<float> positions = [0.25f, 0.75f];
+
+		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, positions, 2d, false));
+		Assert.False(entry.Flags.Has(EntryFlags.TooDark));
+		Assert.Equal(2, entry.grayBytes.Count);
+		Assert.Equal(2, entry.PHashes.Count);
+		Assert.Same(brightFrame, entry.grayBytes[0.5d]);
+
+		entry.Flags.Set(EntryFlags.TooDark);
+		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, positions, 2d, false));
+		Assert.False(entry.Flags.Has(EntryFlags.TooDark));
+	}
+
+	[SkippableFact]
+	public void GetGrayBytesFromVideo_AllBlackFrames_AreStillExcluded() {
+		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
+		using var guard = new FfmpegStaticStateGuard();
+		FfmpegEngine.UseNativeBinding = false;
+		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.none;
+		string blackClip = GenerateBlackClip();
+		var entry = CreateEntry(blackClip);
+
+		Assert.False(FfmpegEngine.GetGrayBytesFromVideo(entry, [0.25f, 0.75f], 2d, false));
+		Assert.True(entry.Flags.Has(EntryFlags.TooDark));
+		Assert.Equal(2, entry.grayBytes.Count);
+	}
+
+	string GenerateBlackClip() {
+		string path = Path.Combine(_fixture.TempDir, $"black_{Guid.NewGuid():N}.mkv");
+		var startInfo = new ProcessStartInfo {
+			FileName = FfmpegEngine.FFmpegPath,
+			UseShellExecute = false,
+			RedirectStandardError = true,
+			CreateNoWindow = true
+		};
+		foreach (string argument in new[] {
+			"-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=2:d=2",
+			"-frames:v", "4", "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-y", path
+		})
+			startInfo.ArgumentList.Add(argument);
+		using var process = Process.Start(startInfo)!;
+		string error = process.StandardError.ReadToEnd();
+		process.WaitForExit();
+		Assert.True(process.ExitCode == 0, $"Failed to generate black test clip: {error}");
+		return path;
+	}
+
+	static FileEntry CreateEntry(string path) => new(path) {
+		mediaInfo = new MediaInfo {
+			Duration = TimeSpan.FromSeconds(2),
+			Streams = []
+		}
+	};
 }

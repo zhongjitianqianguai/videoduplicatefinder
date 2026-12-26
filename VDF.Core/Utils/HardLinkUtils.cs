@@ -76,6 +76,32 @@ namespace VDF.Core.Utils {
 				throw new IOException($"Failed to create hard link '{linkPath}' -> '{existingFilePath}' (errno {Mono.Unix.Native.Stdlib.GetLastError()}). Note: hard links require both paths to be on the same filesystem.");
 		}
 
+		/// <summary>Creates the replacement before atomically exchanging the original path.</summary>
+		internal static void ReplaceWithLink(string path, string targetPath, bool hardLink) {
+			path = Path.GetFullPath(path);
+			targetPath = Path.GetFullPath(targetPath);
+			if (PathComparer.ForCurrentPlatform.Equals(path, targetPath))
+				throw new IOException("A file cannot be replaced with a link to itself.");
+			if (!File.Exists(path) || !File.Exists(targetPath))
+				throw new FileNotFoundException("Both the original file and the file to keep must exist.");
+
+			string temporary = Path.Combine(Path.GetDirectoryName(path)!, $".vdf-link-{Guid.NewGuid():N}.tmp");
+			try {
+				if (hardLink)
+					CreateHardLink(temporary, targetPath);
+				else
+					File.CreateSymbolicLink(temporary, targetPath);
+				if (!File.Exists(temporary))
+					throw new IOException("The replacement link could not be verified; the original file was retained.");
+				// The temporary link is on the same volume. A failed rename leaves the
+				// original intact; no delete-before-create window is needed.
+				File.Move(temporary, path, overwrite: true);
+			}
+			finally {
+				try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+			}
+		}
+
 		[StructLayout(LayoutKind.Sequential)]
 		private struct BY_HANDLE_FILE_INFORMATION {
 			public uint FileAttributes;
@@ -99,6 +125,28 @@ namespace VDF.Core.Utils {
 		const int ERROR_MORE_DATA = 234;
 		const uint FILE_READ_ATTRIBUTES = 0x0080;
 		const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+
+		internal readonly record struct DirectoryIdentity(ulong Device, ulong File);
+
+		// Open the directory target (including junctions) rather than the link
+		// itself. Missing identity information must not imply equality or absence.
+		internal static DirectoryIdentity? TryGetDirectoryIdentity(string path) {
+			if (CoreUtils.IsWindows) {
+				if (!TryGetFileIdWindows(path, out var id)) return null;
+				ulong index = ((ulong)id.FileIndexHigh << 32) | id.FileIndexLow;
+				return index == 0 || id.VolumeSerial == 0 ? null : new DirectoryIdentity(id.VolumeSerial, index);
+			}
+			try {
+				if (Mono.Unix.Native.Syscall.stat(path, out var stat) != 0 || stat.st_ino == 0)
+					return null;
+				return new DirectoryIdentity((ulong)stat.st_dev, (ulong)stat.st_ino);
+			}
+			catch (Exception ex) when (FileAvailability.IsUnavailableException(ex) ||
+				ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException) {
+				// The native POSIX helper may be unavailable in a self-contained build.
+				return null;
+			}
+		}
 
 		public static bool AreSameFile(string filepath, string otherFilepath) {
 			if (CoreUtils.IsWindows)
@@ -157,7 +205,7 @@ namespace VDF.Core.Utils {
 				return true;
 			}
 			catch (Exception ex) {
-				Logger.Instance.Info($"Failed getting file id for file: {filepath}, reason: {ex.Message}");
+				Logger.Instance.TryInfo($"Failed getting file id for file: {filepath}, reason: {ex.Message}");
 				return false;
 			}
 		}

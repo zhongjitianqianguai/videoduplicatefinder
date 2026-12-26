@@ -31,4 +31,10 @@ namespace VDF.GUI.Data {
 		[JsonPropertyName("items")]
 		public List<DuplicateItemVM> Items { get; set; } = new();
 	}
+
+	// Import historically used only the items array and ignored envelope metadata.
+	internal sealed class ImportedScanResultsEnvelope {
+		[JsonPropertyName("items")]
+		public List<DuplicateItemVM>? Items { get; set; }
+	}
 }

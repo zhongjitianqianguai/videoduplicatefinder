@@ -43,6 +43,11 @@ namespace VDF.CLI.Commands {
 			DefaultValueFactory = _ => 96f
 		};
 
+		internal static readonly Option<int> ThumbnailCount = new("--thumbnail-count") {
+			Description = "Number of evenly spaced video frames to compare. Default: 5.",
+			DefaultValueFactory = _ => 5
+		};
+
 		internal static readonly Option<int> Parallelism = new("--parallelism") {
 			Description = "Maximum degree of parallelism for hashing. Default: 1.",
 			DefaultValueFactory = _ => 1
@@ -124,41 +129,58 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static void ApplyToSettings(Settings s, ParseResult r) {
+			FileInfo? settingsFile = r.GetValue(SettingsFile);
+			bool applyCliDefaults = settingsFile == null || !settingsFile.Exists;
+
+			bool ShouldApply<T>(Option<T> option) {
+				var optionResult = r.GetResult(option);
+				return optionResult != null && (applyCliDefaults || !optionResult.Implicit);
+			}
+
 			var includes = r.GetValue(Include);
-			if (includes != null)
+			if (ShouldApply(Include) && includes != null)
 				foreach (var p in includes) s.IncludeList.Add(p);
 
 			var excludes = r.GetValue(Exclude);
-			if (excludes != null)
+			if (ShouldApply(Exclude) && excludes != null)
 				foreach (var p in excludes) s.BlackList.Add(p);
 
-			s.Threshhold = r.GetValue(Threshold);
-			s.Percent = r.GetValue(Percent);
-			// Commands that don't register --parallelism (e.g. 'compare') get default(int) == 0
-			// back from GetValue, and 0 is the one value ParallelOptions rejects (#804). Remap
-			// only that sentinel to the documented default of 1; -1 (unbounded) and any positive
-			// value the user actually passed are left untouched.
-			int parallelism = r.GetValue(Parallelism);
-			s.MaxDegreeOfParallelism = parallelism == 0 ? 1 : parallelism;
-			s.IncludeSubDirectories = !r.GetValue(NoSubdirs);
-			s.IncludeImages = r.GetValue(IncludeImages);
-			s.UsePHashing = r.GetValue(UsePhash);
-			s.UseNativeFfmpegBinding = r.GetValue(NativeFfmpeg);
-			s.HardwareAccelerationMode = r.GetValue(HardwareAccel);
+			if (ShouldApply(Threshold)) s.Threshhold = r.GetValue(Threshold);
+			if (ShouldApply(Percent)) s.Percent = r.GetValue(Percent);
+			if (ShouldApply(ThumbnailCount))
+				s.ThumbnailCount = Math.Max(1, r.GetValue(ThumbnailCount));
+			if (ShouldApply(Parallelism)) {
+				// Zero is not a valid ParallelOptions value. Commands without --parallelism
+				// have no result for this option and therefore leave loaded settings alone.
+				int parallelism = r.GetValue(Parallelism);
+				s.MaxDegreeOfParallelism = parallelism == 0 ? 1 : parallelism;
+			}
+			if (ShouldApply(NoSubdirs)) s.IncludeSubDirectories = !r.GetValue(NoSubdirs);
+			if (ShouldApply(IncludeImages)) s.IncludeImages = r.GetValue(IncludeImages);
+			if (ShouldApply(UsePhash)) s.UsePHashing = r.GetValue(UsePhash);
+			if (ShouldApply(NativeFfmpeg)) s.UseNativeFfmpegBinding = r.GetValue(NativeFfmpeg);
+			if (ShouldApply(HardwareAccel)) s.HardwareAccelerationMode = r.GetValue(HardwareAccel);
 
 			var db = r.GetValue(Database);
-			if (db != null) s.CustomDatabaseFolder = db;
+			if (ShouldApply(Database) && db != null) s.CustomDatabaseFolder = db;
 
 			var ffArgs = r.GetValue(CustomFfArgs);
-			if (ffArgs != null) s.CustomFFArguments = ffArgs;
+			if (ShouldApply(CustomFfArgs) && ffArgs != null) s.CustomFFArguments = ffArgs;
 
-			s.DatabaseCheckpointIntervalMinutes = r.GetValue(CheckpointInterval);
-			s.IncludeNonExistingFiles = r.GetValue(IncludeNonExistingFiles);
-			s.EnablePartialClipDetection = r.GetValue(EnablePartialClipDetection);
-			s.PartialClipMinRatio = r.GetValue(PartialClipMinRatio);
-			s.PartialClipSimilarityThreshold = r.GetValue(PartialClipSimilarityThreshold);
-			s.PartialClipRequireVisualMatch = r.GetValue(PartialClipRequireVisualMatch);
-			s.PartialClipVisualThreshold = r.GetValue(PartialClipVisualThreshold);
+			if (ShouldApply(CheckpointInterval))
+				s.DatabaseCheckpointIntervalMinutes = r.GetValue(CheckpointInterval);
+			if (ShouldApply(IncludeNonExistingFiles))
+				s.IncludeNonExistingFiles = r.GetValue(IncludeNonExistingFiles);
+			if (ShouldApply(EnablePartialClipDetection))
+				s.EnablePartialClipDetection = r.GetValue(EnablePartialClipDetection);
+			if (ShouldApply(PartialClipMinRatio))
+				s.PartialClipMinRatio = r.GetValue(PartialClipMinRatio);
+			if (ShouldApply(PartialClipSimilarityThreshold))
+				s.PartialClipSimilarityThreshold = r.GetValue(PartialClipSimilarityThreshold);
+			if (ShouldApply(PartialClipRequireVisualMatch))
+				s.PartialClipRequireVisualMatch = r.GetValue(PartialClipRequireVisualMatch);
+			if (ShouldApply(PartialClipVisualThreshold))
+				s.PartialClipVisualThreshold = r.GetValue(PartialClipVisualThreshold);
 		}
 
 		internal static void AddScanOptions(Command cmd) {
@@ -166,6 +188,7 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(Exclude);
 			cmd.Options.Add(Threshold);
 			cmd.Options.Add(Percent);
+			cmd.Options.Add(ThumbnailCount);
 			cmd.Options.Add(Parallelism);
 			cmd.Options.Add(Database);
 			cmd.Options.Add(NoSubdirs);

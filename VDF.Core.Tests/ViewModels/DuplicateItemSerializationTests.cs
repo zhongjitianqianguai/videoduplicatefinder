@@ -16,6 +16,7 @@
 
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 
 namespace VDF.Core.Tests.ViewModels;
@@ -54,6 +55,10 @@ public class DuplicateItemSerializationTests {
 			Flags = DuplicateFlags.Flipped,
 			ThumbnailTimestamps = new List<TimeSpan> { TimeSpan.FromSeconds(6) },
 			PartialClipOffset = TimeSpan.FromSeconds(3),
+			DeepReviewKind = DeepReviewDisplayKind.Equivalent,
+			DeepReviewConfidence = 0.987,
+			DeepReviewPairCount = 1,
+			DeepReviewDetails = "b.mp4: Duplicate 98.7%",
 		};
 
 		string json = JsonSerializer.Serialize(item, CrossAssemblyTestContext.Default.DuplicateItem);
@@ -79,5 +84,28 @@ public class DuplicateItemSerializationTests {
 		Assert.Equal(item.IsImage, restored.IsImage);
 		Assert.Equal(item.ThumbnailTimestamps, restored.ThumbnailTimestamps);
 		Assert.Equal(item.PartialClipOffset, restored.PartialClipOffset);
+		Assert.Equal(item.DeepReviewKind, restored.DeepReviewKind);
+		Assert.Equal(item.DeepReviewConfidence, restored.DeepReviewConfidence);
+		Assert.Equal(item.DeepReviewPairCount, restored.DeepReviewPairCount);
+		Assert.Equal(item.DeepReviewDetails, restored.DeepReviewDetails);
+	}
+
+	[Fact]
+	public void CloneForGroup_ClearsGroupScopedDeepReviewSummary() {
+		var item = new DuplicateItem {
+			GroupId = Guid.NewGuid(),
+			DeepReviewKind = DeepReviewDisplayKind.Mixed,
+			DeepReviewConfidence = 0.99,
+			DeepReviewPairCount = 3,
+			DeepReviewDetails = "former group evidence",
+		};
+
+		DuplicateItem clone = item.CloneForGroup(Guid.NewGuid());
+
+		Assert.Equal(DeepReviewDisplayKind.None, clone.DeepReviewKind);
+		Assert.Null(clone.DeepReviewConfidence);
+		Assert.Equal(0, clone.DeepReviewPairCount);
+		Assert.Empty(clone.DeepReviewDetails);
+		Assert.Equal(DeepReviewDisplayKind.Mixed, item.DeepReviewKind);
 	}
 }

@@ -26,7 +26,7 @@ namespace VDF.GUI.ViewModels {
 		public void SetHoveredMetric(DuplicateItemVM item, string metric) {
 			var groupId = item.ItemInfo.GroupId;
 			_lastHoveredGroupId = groupId;
-			var groupItems = Duplicates.Where(d => d.ItemInfo.GroupId == groupId).ToList();
+			var groupItems = GetDuplicateRowsByGroup(groupId);
 
 			foreach (var gi in groupItems) {
 				switch (metric) {
@@ -124,7 +124,7 @@ namespace VDF.GUI.ViewModels {
 
 		public void ClearHoveredMetric(DuplicateItemVM item) {
 			var groupId = item.ItemInfo.GroupId;
-			foreach (var gi in Duplicates.Where(d => d.ItemInfo.GroupId == groupId)) {
+			foreach (var gi in GetDuplicateRowsByGroup(groupId)) {
 				gi.DurationDiff = null;
 				gi.FrameSizeDiff = null;
 				gi.SizeDiff = null;

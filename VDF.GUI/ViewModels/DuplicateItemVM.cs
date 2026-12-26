@@ -16,11 +16,15 @@
 
 using System.Diagnostics;
 using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls.Primitives;
 using Avalonia.Media.Imaging;
+using Avalonia.Media;
 using Avalonia.Threading;
 using ReactiveUI;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 using VDF.GUI.Data;
 using VDF.GUI.Utils;
@@ -29,6 +33,12 @@ namespace VDF.GUI.ViewModels {
 
 	[DebuggerDisplay("{ItemInfo.Path,nq} - {ItemInfo.GroupId}")]
 	public sealed class DuplicateItemVM : ReactiveObject, IJsonOnDeserialized {
+		// Decoding on the UI thread makes every newly realized row block wheel input.
+		// A small shared limit keeps fast scrolling from turning into a burst of disk IO.
+		static readonly SemaphoreSlim ThumbnailDecodeSlots = new(2, 2);
+		readonly object thumbnailLoadGate = new();
+		CancellationTokenSource? thumbnailLoadCancellation;
+
 		//For JSON deserialization only
 #pragma warning disable CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
 		public DuplicateItemVM() { }
@@ -48,24 +58,40 @@ namespace VDF.GUI.ViewModels {
 		void WireThumbnailUpdates() {
 			if (ItemInfo == null) return;
 			ItemInfo.ThumbnailsUpdated += () => {
+				var token = ItemInfo.ThumbnailCancellation;
+				ItemInfo.HasPackedThumbnail = static () => false;
 				try {
-
+					token.ThrowIfCancellationRequested();
+					var provider = ThumbCacheHelpers.Provider;
+					if (provider == null) return;
 					// Width is part of the key so thumbnails generated at different
 					// ThumbnailMaxWidth values don't collide. Without it, re-scanning at a
 					// larger width keeps serving the old, lower-resolution JPEG (AppendIfMissing
 					// never overwrites), which the UI then upscales -> fuzzy/pixelated (issue #776).
-					var key = ThumbCacheHelpers.XxHash64Hex(
-						ItemInfo.Path + "|w=" + SettingsFile.Instance.ThumbnailMaxWidth);
+					int width = ItemInfo.ThumbnailWidth;
+					var key = ThumbCacheHelpers.XxHash64Hex(ItemInfo.Path + "|w=" + width + IncrementalThumbnailSuffix +
+						(width == 0 ? "|placeholder" : ""));
 
-					ThumbCacheHelpers.Provider?.AppendIfMissing(key, stream => {
-						var uiBmp = ImageUtils.JoinImages(ItemInfo.ImageList, stream);
-						if (uiBmp != null) {
-							LRUBitmapCache.GetOrCreate(key, () => uiBmp);
-						}
-					});
-					ThumbnailKey = key;
-
+					Bitmap? uiBmp = null;
+					try {
+						bool produced = false;
+						var stored = provider.AppendIfMissing(key, stream => {
+							produced = true;
+							uiBmp = ImageUtils.JoinImages(ItemInfo.ImageList, stream, token);
+						}, token, verifyJpeg: true);
+						token.ThrowIfCancellationRequested();
+						if (!ReferenceEquals(provider, ThumbCacheHelpers.Provider)) return;
+						if (produced && uiBmp == null) return;
+						if (uiBmp != null && ReferenceEquals(LRUBitmapCache.GetOrCreate(provider.BitmapKey(key), () => uiBmp), uiBmp))
+							uiBmp = null; // The cache now owns this bitmap.
+						ThumbnailKey = key;
+						if (width > 0 && stored.len > 0)
+							ItemInfo.HasPackedThumbnail = () => ReferenceEquals(provider, ThumbCacheHelpers.Provider) &&
+								ThumbnailKey == key && provider.TryGetReadableEntry(key, out _, out _);
+					}
+					finally { uiBmp?.Dispose(); }
 				}
+				catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
 				catch { /* ignore */ }
 				Dispatcher.UIThread.Post(() => this.RaisePropertyChanged(nameof(Thumbnail)), DispatcherPriority.Render);
 
@@ -76,31 +102,173 @@ namespace VDF.GUI.ViewModels {
 		[JsonInclude]
 		public string ThumbnailKey { get; set; }
 
-		[JsonIgnore]
-		private Bitmap? _thumbnail;
+		internal void RefreshThumbnail() => this.RaisePropertyChanged(nameof(Thumbnail));
 
 		[JsonIgnore]
 		public Bitmap? Thumbnail {
 			get {
 				if (string.IsNullOrEmpty(ThumbnailKey)) return null;
-				if (ThumbCacheHelpers.Provider == null)
+				var provider = ThumbCacheHelpers.Provider;
+				if (provider == null)
 #if DEBUG
 					throw new InvalidOperationException("No active thumbnail provider");
 #else
 					return null;
 #endif
-				try {
-					return LRUBitmapCache.GetOrCreate(ThumbnailKey, () => {
-						using var s = ThumbCacheHelpers.Provider.OpenKey(ThumbnailKey);
-						if (s == null) return null!;
-						return new Avalonia.Media.Imaging.Bitmap(s);
-					});
-				}
-				catch {
-					return null;
-				}
+				return LRUBitmapCache.TryGet(provider.BitmapKey(ThumbnailKey), out var bitmap) ? bitmap : null;
 			}
-			set => this.RaiseAndSetIfChanged(ref _thumbnail, value);
+		}
+
+		[JsonIgnore]
+		public bool HasAiUpscaleResult => IsAiUpscaleDetectionPending || ItemInfo.AiUpscaleDetectionCompleted ||
+			ItemInfo.AiUpscaleSourcePath.Length > 0 || ItemInfo.AiUpscalePreferredOriginal;
+		[JsonIgnore]
+		public string AiUpscaleDisplay => IsAiUpscaleDetectionPending
+			? App.Lang["AiUpscale.Status.Analysing"]
+			: ItemInfo.IsLikelyAiUpscale
+			? string.Format(App.Lang["AiUpscale.Status.Suspected"], ItemInfo.AiUpscaleProbability)
+			: ItemInfo.AiUpscalePreferredOriginal
+				? App.Lang["AiUpscale.Status.Original"]
+				: ItemInfo.AiUpscaleSourcePath.Length > 0
+					? string.Format(App.Lang[ItemInfo.AiUpscaleProbability >= 60
+						? "AiUpscale.Status.Review"
+						: "AiUpscale.Status.LowRisk"], ItemInfo.AiUpscaleProbability)
+					: string.Empty;
+		[JsonIgnore]
+		public IBrush AiUpscaleForeground => IsAiUpscaleDetectionPending
+			? Brushes.Gray
+			: ItemInfo.IsLikelyAiUpscale
+			? Brushes.OrangeRed
+			: ItemInfo.AiUpscalePreferredOriginal ? Brushes.LightGreen : Brushes.Goldenrod;
+		[JsonIgnore]
+		public string AiUpscaleToolTip => ItemInfo.AiUpscaleReason;
+		bool _IsAiUpscaleDetectionPending;
+		[JsonIgnore]
+		public bool IsAiUpscaleDetectionPending {
+			get => _IsAiUpscaleDetectionPending;
+			private set => this.RaiseAndSetIfChanged(ref _IsAiUpscaleDetectionPending, value);
+		}
+
+		internal void SetAiUpscaleDetectionPending(bool value) {
+			IsAiUpscaleDetectionPending = value;
+			RefreshAiUpscaleStatus();
+		}
+
+		internal void RefreshAiUpscaleStatus() {
+			this.RaisePropertyChanged(nameof(HasAiUpscaleResult));
+			this.RaisePropertyChanged(nameof(AiUpscaleDisplay));
+			this.RaisePropertyChanged(nameof(AiUpscaleForeground));
+			this.RaisePropertyChanged(nameof(AiUpscaleToolTip));
+		}
+
+		[JsonIgnore]
+		public bool HasDeepReviewResult => ItemInfo.DeepReviewKind != DeepReviewDisplayKind.None;
+		[JsonIgnore]
+		public string DeepReviewDisplay {
+			get {
+				if (!HasDeepReviewResult) return string.Empty;
+				string display = GetDeepReviewKindLabel(ItemInfo.DeepReviewKind);
+				if (ItemInfo.DeepReviewConfidence is double confidence)
+					display = string.Format(App.Lang["DeepReview.Display.Score"], display, confidence * 100d);
+				if (ItemInfo.DeepReviewPairCount > 1)
+					display = string.Format(App.Lang["DeepReview.Display.PairCount"],
+						display, ItemInfo.DeepReviewPairCount);
+				return display;
+			}
+		}
+		[JsonIgnore]
+		public IBrush DeepReviewForeground => ItemInfo.DeepReviewKind switch {
+			DeepReviewDisplayKind.Equivalent => Brushes.LightGreen,
+			DeepReviewDisplayKind.RelatedKeepBoth => Brushes.DeepSkyBlue,
+			DeepReviewDisplayKind.Unrelated => Brushes.OrangeRed,
+			DeepReviewDisplayKind.ManualReview => Brushes.Gray,
+			DeepReviewDisplayKind.Mixed => Brushes.Goldenrod,
+			_ => Brushes.Transparent,
+		};
+		[JsonIgnore]
+		public string DeepReviewToolTip => HasDeepReviewResult
+			? App.Lang["DeepReview.Tooltip.Disclaimer"] +
+				(ItemInfo.DeepReviewDetails.Length > 0
+					? Environment.NewLine + Environment.NewLine + ItemInfo.DeepReviewDetails
+					: string.Empty)
+			: string.Empty;
+
+		internal static string GetDeepReviewKindLabel(DeepReviewDisplayKind kind) =>
+			App.Lang[kind switch {
+				DeepReviewDisplayKind.Equivalent => "DeepReview.Status.Equivalent",
+				DeepReviewDisplayKind.RelatedKeepBoth => "DeepReview.Status.RelatedKeepBoth",
+				DeepReviewDisplayKind.Unrelated => "DeepReview.Status.Unrelated",
+				DeepReviewDisplayKind.ManualReview => "DeepReview.Status.ManualReview",
+				DeepReviewDisplayKind.Mixed => "DeepReview.Status.Mixed",
+				_ => "DeepReview.Status.None",
+			}];
+
+		internal void RefreshDeepReviewStatus() {
+			this.RaisePropertyChanged(nameof(HasDeepReviewResult));
+			this.RaisePropertyChanged(nameof(DeepReviewDisplay));
+			this.RaisePropertyChanged(nameof(DeepReviewForeground));
+			this.RaisePropertyChanged(nameof(DeepReviewToolTip));
+		}
+
+		internal void BeginVisibleThumbnailLoad() {
+			var key = ThumbnailKey;
+			var provider = ThumbCacheHelpers.Provider;
+			if (string.IsNullOrEmpty(key) || provider == null || LRUBitmapCache.TryGet(provider.BitmapKey(key), out _))
+				return;
+
+			CancellationTokenSource cancellation;
+			lock (thumbnailLoadGate) {
+				if (thumbnailLoadCancellation is { IsCancellationRequested: false })
+					return;
+				cancellation = new CancellationTokenSource();
+				thumbnailLoadCancellation = cancellation;
+			}
+			_ = LoadVisibleThumbnailAsync(key, provider, cancellation);
+		}
+
+		internal void CancelVisibleThumbnailLoad() {
+			lock (thumbnailLoadGate)
+				thumbnailLoadCancellation?.Cancel();
+		}
+
+		async Task LoadVisibleThumbnailAsync(string key, ThumbPack provider, CancellationTokenSource cancellation) {
+			var token = cancellation.Token;
+			var enteredDecodeSlot = false;
+			try {
+				await ThumbnailDecodeSlots.WaitAsync(token);
+				enteredDecodeSlot = true;
+				token.ThrowIfCancellationRequested();
+
+				await Task.Run(() => {
+					token.ThrowIfCancellationRequested();
+					LRUBitmapCache.GetOrCreate(provider.BitmapKey(key), () => {
+						using var stream = provider.OpenKey(key, out var offset);
+						if (stream == null || stream.Length == 0) return null;
+						try { return new Bitmap(stream); }
+						catch {
+							if (!token.IsCancellationRequested) provider.ReportFailedDecode(offset, checked((int)stream.Length));
+							throw;
+						}
+					});
+				}, token);
+
+				if (!token.IsCancellationRequested)
+					Dispatcher.UIThread.Post(() => {
+						if (!token.IsCancellationRequested && ThumbnailKey == key && ReferenceEquals(provider, ThumbCacheHelpers.Provider))
+							this.RaisePropertyChanged(nameof(Thumbnail));
+					}, DispatcherPriority.Background);
+			}
+			catch (OperationCanceledException) { }
+			catch { /* A damaged thumbnail must not interrupt scrolling. */ }
+			finally {
+				if (enteredDecodeSlot)
+					ThumbnailDecodeSlots.Release();
+				lock (thumbnailLoadGate) {
+					if (ReferenceEquals(thumbnailLoadCancellation, cancellation))
+						thumbnailLoadCancellation = null;
+				}
+				cancellation.Dispose();
+			}
 		}
 #pragma warning restore CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
 
@@ -165,6 +333,11 @@ namespace VDF.GUI.ViewModels {
 		/// </summary>
 		[JsonIgnore]
 		internal bool IsVisibleInFilter = true;
+		internal long IndexedResultId;
+		[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+		public string? IncrementalThumbnailSuffix { get; set; }
+		internal bool IndexedResultVisible = true;
+		internal bool IndexedOriginalChecked;
 
 		public bool EqualsFull(DuplicateItemVM other) {
 			if (ReferenceEquals(null, other)) return false;

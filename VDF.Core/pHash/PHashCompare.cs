@@ -27,6 +27,9 @@ namespace VDF.Core.pHash {
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		static int Hamming(ulong a, ulong b) => BitOperations.PopCount(a ^ b);
 
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static float Similarity(ulong a, ulong b) => 1f - Hamming(a, b) / 64f;
+
 		/// <summary>
 		/// “if ~X% match, it is a duplicate”
 		/// </summary>
@@ -39,7 +42,7 @@ namespace VDF.Core.pHash {
 		public static bool IsDuplicateByPercent(ulong a, ulong b, out float similarity, double percent = 0.90,  bool strict = true) {
 			if (percent < 0 || percent > 1) throw new ArgumentOutOfRangeException(nameof(percent));
 			int d = Hamming(a, b);
-			similarity = 1f - (d / 64f);
+			similarity = 1f - d / 64f;
 			double bits = (1.0 - percent) * 64.0;
 			int maxBits = strict ? (int)Math.Floor(bits) : (int)Math.Round(bits);
 			return d <= maxBits;

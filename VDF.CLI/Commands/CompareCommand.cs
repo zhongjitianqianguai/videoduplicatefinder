@@ -17,14 +17,19 @@
 using System.CommandLine;
 using VDF.CLI.Output;
 using VDF.Core;
+using VDF.Core.Utils;
 
 namespace VDF.CLI.Commands {
 	internal static class CompareCommand {
 		internal static Command Build() {
 			var cmd = new Command("compare", "Compare previously scanned hashes and output duplicate groups. Requires a prior 'scan' run.");
+			var pairBlacklistOpt = new Option<FileInfo?>("--pairs-blacklist") {
+				Description = "BlacklistedPairs.json containing explicit path pairs to exclude before clustering."
+			};
 
 			cmd.Options.Add(SharedOptions.Threshold);
 			cmd.Options.Add(SharedOptions.Percent);
+			cmd.Options.Add(SharedOptions.ThumbnailCount);
 			cmd.Options.Add(SharedOptions.Parallelism);
 			cmd.Options.Add(SharedOptions.IncludeImages);
 			cmd.Options.Add(SharedOptions.Database);
@@ -32,14 +37,27 @@ namespace VDF.CLI.Commands {
 			cmd.Options.Add(SharedOptions.SettingsFile);
 			cmd.Options.Add(SharedOptions.Format);
 			cmd.Options.Add(SharedOptions.Output);
+			cmd.Options.Add(pairBlacklistOpt);
 
 			cmd.SetAction(async (parseResult, ct) => {
-				var engine = new ScanEngine();
+				var engine = new ScanEngine {
+					Settings = ScanRunner.LoadOrCreateSettings(parseResult.GetValue(SharedOptions.SettingsFile))
+				};
 				SharedOptions.ApplyToSettings(engine.Settings, parseResult);
 				// 'compare' has no --include option; without this, the empty include list
 				// would make the inclusion filter skip every database entry (0 results, #790).
 				if (engine.Settings.IncludeList.Count == 0)
 					engine.Settings.ScanAgainstEntireDatabase = true;
+				var pairBlacklist = parseResult.GetValue(pairBlacklistOpt);
+				if (pairBlacklist != null) {
+					if (!pairBlacklist.Exists) {
+						Console.Error.WriteLine($"Pair blacklist not found: {pairBlacklist.FullName}");
+						return 1;
+					}
+					engine.PairBlacklist = PairBlacklistStore.Load(
+						pairBlacklist.FullName, message => Console.Error.WriteLine($"Warning: {message}"));
+					Console.Error.WriteLine($"Loaded {engine.PairBlacklist.Count:N0} explicit false-pair edge(s).");
+				}
 				ScanRunner.WireProgress(engine);
 
 				var duplicates = await ScanRunner.RunCompareAsync(engine, ct);
@@ -55,6 +73,7 @@ namespace VDF.CLI.Commands {
 				else {
 					Console.Write(output);
 				}
+				return 0;
 			});
 
 			return cmd;

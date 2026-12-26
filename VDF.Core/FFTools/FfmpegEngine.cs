@@ -20,12 +20,13 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using FFmpeg.AutoGen;
 using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 
 namespace VDF.Core.FFTools {
-	internal static class FfmpegEngine {
+	internal static partial class FfmpegEngine {
 		static string _FFmpegPath = string.Empty;
 		// Re-probes when unresolved (or the binary vanished): a once-only static cache made
 		// an FFmpeg installed/downloaded while the app was running invisible until restart,
@@ -40,6 +41,69 @@ namespace VDF.Core.FFTools {
 		const int TimeoutDuration = 15_000; //15 seconds
 		public static FFHardwareAccelerationMode HardwareAccelerationMode;
 		public static string CustomFFArguments = string.Empty;
+		static int _hardwareAccelerationDisabledForSession;
+
+		internal static FFHardwareAccelerationMode EffectiveHardwareAccelerationMode =>
+			Volatile.Read(ref _hardwareAccelerationDisabledForSession) == 0
+				? HardwareAccelerationMode
+				: FFHardwareAccelerationMode.none;
+
+		internal static void BeginHardwareAccelerationSession() =>
+			Interlocked.Exchange(ref _hardwareAccelerationDisabledForSession, 0);
+
+		static readonly SemaphoreSlim HardwareDecoder = new(1, 1);
+		sealed class DecoderLease : IDisposable {
+			public void Dispose() => HardwareDecoder.Release();
+		}
+
+		internal static async ValueTask<IDisposable?> EnterHardwareDecoderAsync(CancellationToken token) {
+			token.ThrowIfCancellationRequested();
+			if (ScanEngine.ResolveGatherParallelism(-1, EffectiveHardwareAccelerationMode) != 1) return null;
+			await HardwareDecoder.WaitAsync(token).ConfigureAwait(false);
+			if (EffectiveHardwareAccelerationMode != FFHardwareAccelerationMode.none)
+				return new DecoderLease();
+			HardwareDecoder.Release();
+			return null;
+		}
+
+		static IDisposable? EnterHardwareDecoder(CancellationToken token) =>
+			EnterHardwareDecoderAsync(token).AsTask().GetAwaiter().GetResult();
+
+		internal static bool IsFatalHardwareAccelerationError(string diagnostic) =>
+			!string.IsNullOrEmpty(diagnostic) && (
+				diagnostic.Contains("CUDA_ERROR_ILLEGAL_ADDRESS", StringComparison.OrdinalIgnoreCase) ||
+				diagnostic.Contains("CUDA_ERROR_MAP_FAILED", StringComparison.OrdinalIgnoreCase) ||
+				diagnostic.Contains("CUDA_ERROR_OUT_OF_MEMORY", StringComparison.OrdinalIgnoreCase) ||
+				diagnostic.Contains("cuvidMapVideoFrame", StringComparison.OrdinalIgnoreCase) ||
+				diagnostic.Contains("cuMemcpy2DAsync", StringComparison.OrdinalIgnoreCase));
+
+		internal static bool TryDisableHardwareAccelerationAfterFailure(
+			string diagnostic,
+			string file,
+			Exception? exception = null,
+			FFHardwareAccelerationMode? attemptedMode = null) {
+			if (exception is OperationCanceledException)
+				return false;
+
+			FFHardwareAccelerationMode mode = attemptedMode ?? EffectiveHardwareAccelerationMode;
+			bool fatalError = IsFatalHardwareAccelerationError(diagnostic);
+			bool decoderTimeout = exception is TimeoutException &&
+				mode is FFHardwareAccelerationMode.cuda or FFHardwareAccelerationMode.auto;
+			if (mode == FFHardwareAccelerationMode.none || (!fatalError && !decoderTimeout))
+				return false;
+
+			DisableHardwareAccelerationForSession(
+				decoderTimeout && !fatalError ? "decoder timeout" : "fatal decoder error", file);
+			return true;
+		}
+
+		static void DisableHardwareAccelerationForSession(string reason, string file) {
+			if (Interlocked.Exchange(ref _hardwareAccelerationDisabledForSession, 1) != 0)
+				return;
+			Logger.Instance.Info(
+				$"Hardware acceleration disabled for the rest of this scan after a {reason} on '{file}'. " +
+				"The current operation will retry with software decoding.");
+		}
 
 		static bool _useNativeBinding;
 		public static bool UseNativeBinding {
@@ -69,7 +133,10 @@ namespace VDF.Core.FFTools {
 
 		static void RecordNativeSuccess() => _nativeConsecutiveFailures = 0;
 
-		static void RecordNativeFailure(string file, Exception e) {
+		internal static void RecordNativeFailure(string file, Exception e, CancellationToken token) {
+			token.ThrowIfCancellationRequested();
+			if (e is OperationCanceledException) return;
+			TryDisableHardwareAccelerationAfterFailure(e.ToString(), file, e);
 			if (_nativeDisabledForSession)
 				return;
 			int n = ++_nativeConsecutiveFailures;
@@ -86,6 +153,7 @@ namespace VDF.Core.FFTools {
 		}
 
 		const int DefaultJpegQuality = 90;
+		const string SimpleComplexFilterConflict = "Simple and complex filtering cannot be used together for the same stream";
 
 
 		// Vulkan hardware decoding through the native FFmpeg binding segfaults the whole
@@ -97,7 +165,8 @@ namespace VDF.Core.FFTools {
 		static bool _vulkanNativeWarningLogged;
 
 		internal static AVHWDeviceType GetConfiguredHardwareDeviceType() {
-			if (HardwareAccelerationMode == FFHardwareAccelerationMode.vulkan) {
+			FFHardwareAccelerationMode effectiveMode = EffectiveHardwareAccelerationMode;
+			if (effectiveMode == FFHardwareAccelerationMode.vulkan) {
 				if (!_vulkanNativeWarningLogged) {
 					_vulkanNativeWarningLogged = true;
 					Logger.Instance.Info(
@@ -108,7 +177,7 @@ namespace VDF.Core.FFTools {
 				}
 				return AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 			}
-			return HardwareAccelerationMode switch {
+			return effectiveMode switch {
 				FFHardwareAccelerationMode.vdpau => AVHWDeviceType.AV_HWDEVICE_TYPE_VDPAU,
 				FFHardwareAccelerationMode.dxva2 => AVHWDeviceType.AV_HWDEVICE_TYPE_DXVA2,
 				FFHardwareAccelerationMode.vaapi => AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI,
@@ -121,6 +190,54 @@ namespace VDF.Core.FFTools {
 				FFHardwareAccelerationMode.mediacodec => AVHWDeviceType.AV_HWDEVICE_TYPE_MEDIACODEC,
 				_ => AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
 			};
+		}
+
+		internal static void AddHardwareAccelerationArgument(ICollection<string> arguments) {
+			FFHardwareAccelerationMode effectiveMode = EffectiveHardwareAccelerationMode;
+			if (effectiveMode == FFHardwareAccelerationMode.none)
+				return;
+			arguments.Add("-hwaccel");
+			arguments.Add(effectiveMode.ToString());
+		}
+
+		internal static void CopyOutputAndWaitForExit(
+			Process process,
+			Stream output,
+			TimeSpan timeout,
+			CancellationToken cancellationToken = default,
+			ReadOnlyMemory<byte> input = default) {
+			Task copyOutput = process.StandardOutput.BaseStream.CopyToAsync(output, cancellationToken);
+			Task waitForExit = process.WaitForExitAsync(cancellationToken);
+			// Anonymous-pipe writes can block synchronously. Keep them under the same
+			// deadline as stdout and exit, including when the child never reads stdin.
+			Task writeInput = input.IsEmpty ? Task.CompletedTask : Task.Run(async () => {
+				using var writer = process.StandardInput;
+				var stdin = writer.BaseStream;
+				await stdin.WriteAsync(input, cancellationToken).ConfigureAwait(false);
+				await stdin.FlushAsync(cancellationToken).ConfigureAwait(false);
+			});
+			Task completion = Task.WhenAll(copyOutput, waitForExit, writeInput);
+			try {
+				// This caller is synchronous. Enforce the deadline on the waiting
+				// thread even when the thread pool is saturated by blocked pipes.
+				try {
+					if (!completion.Wait(timeout, cancellationToken))
+						throw new TimeoutException("FFmpeg did not finish processing its pipes before the deadline.");
+				}
+				catch (AggregateException) {
+					// Preserve the original I/O or cancellation exception for callers.
+					completion.GetAwaiter().GetResult();
+					throw;
+				}
+			}
+			catch {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				try { completion.Wait(TimeSpan.FromSeconds(2)); } catch { }
+				throw;
+			}
+			// Because of asynchronous error handlers, see:
+			// https://github.com/dotnet/runtime/issues/18789
+			process.WaitForExit();
 		}
 
 		/// <summary>
@@ -157,12 +274,51 @@ namespace VDF.Core.FFTools {
 
 		static int CountMissingGrayBytePositions(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds) {
 			int missing = 0;
-			for (int i = 0; i < positions.Count; i++) {
-				double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-				if (!videoFile.grayBytes.ContainsKey(position))
-					missing++;
+			lock (DatabaseUtils.SyncRoot) {
+				for (int i = 0; i < positions.Count; i++) {
+					double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
+					if (!videoFile.grayBytes.ContainsKey(position))
+						missing++;
+				}
 			}
 			return missing;
+		}
+
+		static bool IsGrayBytesPositionCached(FileEntry videoFile, double position) {
+			lock (DatabaseUtils.SyncRoot)
+				return videoFile.grayBytes.ContainsKey(position);
+		}
+
+		static void PublishGrayBytesAndPHash(FileEntry videoFile, double position, byte[] grayBytes) {
+			ulong? hash = pHash.PerceptualHash.ComputePHashFromGray32x32(grayBytes);
+			lock (DatabaseUtils.SyncRoot) {
+				if (videoFile.grayBytes.ContainsKey(position))
+					return;
+				videoFile.grayBytes.Add(position, grayBytes);
+				videoFile.PHashes[position] = hash;
+				DatabaseUtils.MarkDirty();
+			}
+		}
+
+		static bool UpdateTooDarkFlag(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds) {
+			bool allTooDark = positions.Count > 0;
+			lock (DatabaseUtils.SyncRoot) {
+				for (int i = 0; i < positions.Count; i++) {
+					double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
+					if (!videoFile.grayBytes.TryGetValue(position, out byte[]? data) || data == null ||
+						GrayBytesUtils.VerifyGrayScaleValues(data)) {
+						allTooDark = false;
+						break;
+					}
+				}
+				if (videoFile.Flags.Has(EntryFlags.TooDark) != allTooDark) {
+					videoFile.Flags.Set(EntryFlags.TooDark, allTooDark);
+					DatabaseUtils.MarkDirty();
+				}
+			}
+			if (allTooDark)
+				Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
+			return allTooDark;
 		}
 
 		/// <summary>
@@ -177,24 +333,29 @@ namespace VDF.Core.FFTools {
 			FileEntry videoFile,
 			List<float> positions,
 			double maxSamplingDurationSeconds,
-			ref int tooDarkCounter,
-			Action<int>? onSampleComplete) {
+			Action<int>? onSampleComplete,
+			CancellationToken cancellationToken) {
 			const int N = 32;
+			using var lease = EnterHardwareDecoder(cancellationToken);
 			try {
-				using var vsd = new VideoStreamDecoder(videoFile.Path, GetConfiguredHardwareDeviceType());
+				cancellationToken.ThrowIfCancellationRequested();
+				using var vsd = new VideoStreamDecoder(videoFile.Path, GetConfiguredHardwareDeviceType(),
+					cancellationToken: cancellationToken);
 				VideoFrameConverter? converter = null;
 				Size converterSourceSize = default;
 				AVPixelFormat converterSrcFmt = AVPixelFormat.AV_PIX_FMT_NONE;
 				try {
 					for (int i = 0; i < positions.Count; i++) {
+						cancellationToken.ThrowIfCancellationRequested();
 						double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-						if (videoFile.grayBytes.ContainsKey(position)) {
+						if (IsGrayBytesPositionCached(videoFile, position)) {
 							onSampleComplete?.Invoke(i + 1);
 							continue;
 						}
 
 						if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.FromSeconds(position)))
 							throw new Exception($"TryDecodeFrame failed at pos={position} for '{videoFile.Path}'");
+						cancellationToken.ThrowIfCancellationRequested();
 
 						// HW decode reports the real (downloaded) sw_format on the frame itself,
 						// not on the codec context, so we read it post-decode. SW decode keeps it
@@ -224,24 +385,28 @@ namespace VDF.Core.FFTools {
 						AVFrame convertedFrame = converter.Convert(srcFrame);
 						byte[] data = ExtractGray32FromFrame(convertedFrame);
 
-						if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-							tooDarkCounter++;
-						videoFile.grayBytes.Add(position, data);
-						videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
+						PublishGrayBytesAndPHash(videoFile, position, data);
 						onSampleComplete?.Invoke(i + 1);
 					}
 				}
 				finally {
 					converter?.Dispose();
 				}
+				cancellationToken.ThrowIfCancellationRequested();
 				RecordNativeSuccess();
 				return true;
 			}
+			catch (DatabaseSaveException) { throw; }
+			catch (OperationCanceledException) {
+				throw;
+			}
 			catch (Exception e) {
+				if (cancellationToken.IsCancellationRequested)
+					throw new OperationCanceledException(cancellationToken);
 				// One failure recorded per video file (not per position) so the session
 				// circuit breaker reflects per-file native health (issues #793/#795). The
 				// per-sample fallback below still re-attempts native but does not record.
-				RecordNativeFailure(videoFile.Path, e);
+				RecordNativeFailure(videoFile.Path, e, cancellationToken);
 				return false;
 			}
 		}
@@ -254,19 +419,28 @@ namespace VDF.Core.FFTools {
 		/// could not produce (or all of them, without the native binding) fall back to the
 		/// per-frame <see cref="GetThumbnail"/> path, which itself falls back to the FFmpeg process.
 		/// </summary>
-		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging) {
+		internal static unsafe byte[]?[] GetGrayFrames(
+			string filePath,
+			IReadOnlyList<double> positionsSeconds,
+			bool extendedLogging,
+			CancellationToken cancellationToken = default) {
+			cancellationToken.ThrowIfCancellationRequested();
 			const int N = 32;
 			var frames = new byte[]?[positionsSeconds.Count];
 			if (ShouldUseNativeBinding) {
+				using var lease = EnterHardwareDecoder(cancellationToken);
 				try {
-					using var vsd = new VideoStreamDecoder(filePath, GetConfiguredHardwareDeviceType());
+					using var vsd = new VideoStreamDecoder(
+						filePath, GetConfiguredHardwareDeviceType(), cancellationToken: cancellationToken);
 					VideoFrameConverter? converter = null;
 					Size converterSourceSize = default;
 					AVPixelFormat converterSrcFmt = AVPixelFormat.AV_PIX_FMT_NONE;
 					try {
 						for (int i = 0; i < positionsSeconds.Count; i++) {
+							cancellationToken.ThrowIfCancellationRequested();
 							if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.FromSeconds(positionsSeconds[i])))
 								continue;
+							cancellationToken.ThrowIfCancellationRequested();
 
 							Size sourceSize = new(
 								srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width,
@@ -292,30 +466,152 @@ namespace VDF.Core.FFTools {
 					finally {
 						converter?.Dispose();
 					}
+					cancellationToken.ThrowIfCancellationRequested();
 					RecordNativeSuccess();
+				}
+				catch (OperationCanceledException) {
+					throw;
 				}
 				catch (Exception e) {
 					// One failure recorded per video file; the per-frame fallback below still
 					// re-attempts native but does not record (issues #793/#795).
-					RecordNativeFailure(filePath, e);
+					RecordNativeFailure(filePath, e, cancellationToken);
 				}
 			}
 
 			for (int i = 0; i < positionsSeconds.Count; i++) {
+				cancellationToken.ThrowIfCancellationRequested();
 				frames[i] ??= GetThumbnail(new FfmpegSettings {
 					File = filePath,
 					Position = TimeSpan.FromSeconds(positionsSeconds[i]),
 					GrayScale = 1
-				}, extendedLogging);
+				}, extendedLogging, cancellationToken);
 			}
 			return frames;
 		}
 
-		public static unsafe byte[]? GetThumbnail(FfmpegSettings settings, bool extendedLogging) {
+		internal static bool ShouldNormalizeImageThumbnail(FfmpegSettings settings, string diagnostic) =>
+			settings.SoftwareDecodeOnly &&
+			FileUtils.ImageExtensions.Contains(Path.GetExtension(settings.File), StringComparer.OrdinalIgnoreCase) &&
+			!string.IsNullOrEmpty(diagnostic) &&
+			diagnostic.Contains(SimpleComplexFilterConflict, StringComparison.OrdinalIgnoreCase);
+
+		internal static bool ShouldSeekThumbnailInput(FfmpegSettings settings) =>
+			settings.Position != TimeSpan.Zero ||
+			!FileUtils.ImageExtensions.Contains(Path.GetExtension(settings.File), StringComparer.OrdinalIgnoreCase);
+
+		internal static string? BuildThumbnailFilter(FfmpegSettings settings, string? userVfFilter) {
+			bool isGrayByte = settings.GrayScale == 1;
+			if (isGrayByte) {
+				string vfChain = $"scale=32:32:flags=bicubic,format=gray";
+				return userVfFilter != null ? $"{userVfFilter},{vfChain}" : vfChain;
+			}
+
+			if (settings.Fullsize == 1)
+				return userVfFilter;
+
+			int maxWidth = settings.MaxWidth > 0 ? settings.MaxWidth : 100;
+			string thumbnailFilter = $"scale=min({maxWidth}\\,iw):min({maxWidth}\\,ih):force_original_aspect_ratio=decrease";
+			return userVfFilter != null ? $"{thumbnailFilter},{userVfFilter}" : thumbnailFilter;
+		}
+
+		internal static byte[]? RetryThumbnailWithNormalizedPng(
+			FfmpegSettings settings,
+			CancellationToken cancellationToken,
+			Func<string, string, CancellationToken, bool> normalize,
+			Func<FfmpegSettings, CancellationToken, byte[]?> retry) {
+			string normalizedPath = Path.Combine(Path.GetTempPath(), $"vdf-{Guid.NewGuid():N}.png");
+			try {
+				cancellationToken.ThrowIfCancellationRequested();
+				if (!normalize(settings.File, normalizedPath, cancellationToken))
+					return null;
+
+				FfmpegSettings normalizedSettings = settings;
+				normalizedSettings.File = normalizedPath;
+				return retry(normalizedSettings, cancellationToken);
+			}
+			finally {
+				try { File.Delete(normalizedPath); }
+				catch (Exception e) {
+					Logger.Instance.Info($"Failed to remove temporary normalized image '{normalizedPath}': {e.Message}");
+				}
+			}
+		}
+
+		internal static IReadOnlyList<string> BuildImageNormalizationArguments(string sourcePath) => new[] {
+			"-hide_banner", "-loglevel", "error", "-nostdin",
+			"-i", FFToolsUtils.LongPathFix(sourcePath),
+			"-frames:v", "1", "-c:v", "png", "-compression_level", "0", "-f", "image2pipe", "pipe:1"
+		};
+
+		static bool NormalizeImageToPng(string sourcePath, string outputPath, CancellationToken cancellationToken) {
+			string ffmpegPath = FFmpegPath;
+			var psi = new ProcessStartInfo {
+				FileName = ffmpegPath,
+				CreateNoWindow = true,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				WorkingDirectory = Path.GetDirectoryName(ffmpegPath)!,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+			foreach (string argument in BuildImageNormalizationArguments(sourcePath))
+				psi.ArgumentList.Add(argument);
+
+			using var process = new Process { StartInfo = psi };
+			var stderr = new StringBuilder();
+			object stderrLock = new();
+			try {
+				process.Start();
+				process.ErrorDataReceived += (_, e) => {
+					if (e.Data == null) return;
+					lock (stderrLock)
+						stderr.AppendLine(e.Data);
+				};
+				process.BeginErrorReadLine();
+				long outputLength;
+				using (var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+					CopyOutputAndWaitForExit(
+						process, output, TimeSpan.FromMinutes(2), cancellationToken);
+					outputLength = output.Length;
+				}
+				string diagnostic = stderr.ToString();
+				if (process.ExitCode == 0 && outputLength > 0)
+					return true;
+
+				Logger.Instance.Info($"FFmpeg image normalization failed for '{sourcePath}': " +
+					$"exit={process.ExitCode}, bytes={outputLength}. {diagnostic}");
+				return false;
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				throw;
+			}
+			catch (Exception e) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				Logger.Instance.Info($"FFmpeg image normalization failed for '{sourcePath}': {e.Message}");
+				return false;
+			}
+		}
+
+		public static unsafe byte[]? GetThumbnail(
+			FfmpegSettings settings,
+			bool extendedLogging,
+			CancellationToken cancellationToken = default) {
+			using var lease = settings.SoftwareDecodeOnly ? null : EnterHardwareDecoder(cancellationToken);
+			return GetThumbnailCore(settings, extendedLogging, cancellationToken, allowNormalizationFallback: true);
+		}
+
+		static unsafe byte[]? GetThumbnailCore(
+			FfmpegSettings settings,
+			bool extendedLogging,
+			CancellationToken cancellationToken,
+			bool allowNormalizationFallback) {
 
 			const int N = 32;
 			const int ExpectedBytes = N * N;
+			cancellationToken.ThrowIfCancellationRequested();
 			bool isGrayByte = settings.GrayScale == 1;
+			Exception? processFailure = null;
 
 			try {
 				if (ShouldUseNativeBinding) {
@@ -325,7 +621,8 @@ namespace VDF.Core.FFTools {
 						? AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
 						: GetConfiguredHardwareDeviceType();
 
-					using var vsd = new VideoStreamDecoder(settings.File, HWDevice);
+					using var vsd = new VideoStreamDecoder(
+						settings.File, HWDevice, cancellationToken: cancellationToken);
 
 					Size sourceSize = vsd.FrameSize;
 
@@ -334,6 +631,7 @@ namespace VDF.Core.FFTools {
 					// the stream's bit depth (NV12 for 8-bit, P010LE for 10-bit HEVC, etc.).
 					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position))
 						throw new Exception($"TryDecodeFrame failed at pos={settings.Position} for '{settings.File}'. size={sourceSize.Width}x{sourceSize.Height}");
+					cancellationToken.ThrowIfCancellationRequested();
 
 					AVPixelFormat srcPixFmt = vsd.IsHardwareDecode
 						? (AVPixelFormat)srcFrame.format
@@ -396,9 +694,19 @@ namespace VDF.Core.FFTools {
 					}
 				}
 			}
-			catch (Exception e) {
-				Logger.Instance.Info($"Failed using native FFmpeg binding on '{settings.File}', try switching to process mode. Exception: {e}");
+			catch (OperationCanceledException) {
+				throw;
 			}
+			catch (Exception e) {
+				if (cancellationToken.IsCancellationRequested)
+					throw new OperationCanceledException(cancellationToken);
+				Logger.Instance.Info($"Failed using native FFmpeg binding on '{settings.File}', try switching to process mode. Exception: {e}");
+				TryDisableHardwareAccelerationAfterFailure(e.ToString(), settings.File, e);
+			}
+
+			FFHardwareAccelerationMode processHardwareMode = settings.SoftwareDecodeOnly
+				? FFHardwareAccelerationMode.none
+				: EffectiveHardwareAccelerationMode;
 
 			var psi = new ProcessStartInfo {
 				FileName = FFmpegPath,
@@ -418,13 +726,16 @@ namespace VDF.Core.FFTools {
 
 			psi.ArgumentList.Add("-nostdin");
 
-			if (HardwareAccelerationMode != FFHardwareAccelerationMode.none && !settings.SoftwareDecodeOnly) {
+			if (processHardwareMode != FFHardwareAccelerationMode.none) {
 				psi.ArgumentList.Add("-hwaccel");
-				psi.ArgumentList.Add(HardwareAccelerationMode.ToString());
+				psi.ArgumentList.Add(processHardwareMode.ToString());
 			}
 
 			// -ss before -i (faster seek, may be less accurate; OK for frame sampling)
-			psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(settings.Position.ToString(null, CultureInfo.InvariantCulture));
+			// Seeking an image2 input to zero can consume its only frame in FFmpeg.
+			if (ShouldSeekThumbnailInput(settings)) {
+				psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(settings.Position.ToString(null, CultureInfo.InvariantCulture));
+			}
 			psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(settings.File));
 
 			// Parse CustomFFArguments up front so we can detect a user-supplied -vf and merge it
@@ -444,23 +755,15 @@ namespace VDF.Core.FFTools {
 
 			// Filter chain: scale + gray
 			if (isGrayByte) {
-				string vfChain = $"scale={N}:{N}:flags=bicubic,format=gray";
-				if (userVfFilter != null) vfChain = $"{userVfFilter},{vfChain}";
-				psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(vfChain);
+				psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(BuildThumbnailFilter(settings, userVfFilter)!);
 				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
 				psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("gray");
 			}
 			else {
-				if (settings.Fullsize != 1) {
-					int maxW = settings.MaxWidth > 0 ? settings.MaxWidth : 100;
-					// Downscale-only fit into a maxW x maxW bounding box (matching the native
-					// path and the old resize semantics) — small sources keep their size.
-					string vfChain = $"scale=min({maxW}\\,iw):min({maxW}\\,ih):force_original_aspect_ratio=decrease";
-					if (userVfFilter != null) vfChain = $"{vfChain},{userVfFilter}";
+				string? vfChain = BuildThumbnailFilter(settings, userVfFilter);
+				if (vfChain != null) {
+					// Downscale-only fit to maxWidth x maxWidth; small sources keep their size.
 					psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(vfChain);
-				}
-				else if (userVfFilter != null) {
-					psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(userVfFilter);
 				}
 				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("mjpeg");
 				// Map 1-100 quality onto MJPEG's 2-31 qscale (lower = better), same curve
@@ -512,13 +815,8 @@ namespace VDF.Core.FFTools {
 				});
 				process.BeginErrorReadLine();
 				using var ms = new MemoryStream();
-				process.StandardOutput.BaseStream.CopyTo(ms);
-
-				if (!process.WaitForExit(TimeoutDuration)) {
-					throw new TimeoutException($"FFmpeg timed out on file: {settings.File}");
-				}
-				else
-					process.WaitForExit(); // Because of asynchronous event handlers, see: https://github.com/dotnet/runtime/issues/18789
+				CopyOutputAndWaitForExit(
+					process, ms, settings.SoftwareDecodeOnly ? TimeSpan.FromMinutes(2) : TimeSpan.FromMilliseconds(TimeoutDuration), cancellationToken);
 
 				if (process.ExitCode != 0)
 					throw new FFInvalidExitCodeException($"FFmpeg exited with: {process.ExitCode}");
@@ -531,63 +829,116 @@ namespace VDF.Core.FFTools {
 					bytes = null;
 				}
 			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
+				try {
+					if (process.HasExited == false)
+						process.Kill(entireProcessTree: true);
+				}
+				catch { }
+				throw;
+			}
 			catch (Exception e) {
+				processFailure = e;
 				errOut += $"{Environment.NewLine}{e.Message}";
 				try {
 					if (process.HasExited == false)
-						process.Kill();
+						process.Kill(entireProcessTree: true);
 				}
 				catch { }
 				bytes = null;
 			}
 			if (repeatCount > 0)
 				errOut += $" (repeated {repeatCount} more time{(repeatCount == 1 ? string.Empty : "s")})";
+			bool shouldNormalize = bytes == null && allowNormalizationFallback &&
+				ShouldNormalizeImageThumbnail(settings, errOut);
 			// Failures always log (including FFmpeg's stderr); success-with-warnings only
 			// when extended logging is enabled, to avoid noise from benign decoder chatter.
 			if (bytes == null || (extendedLogging && errOut.Length > 0)) {
-				string message = $"{((bytes == null) ? "ERROR: Failed to retrieve" : "WARNING: Problems while retrieving")} {(isGrayByte ? "graybytes" : "thumbnail")} from: {settings.File}";
-				if (extendedLogging) {
-					var args = string.Join(" ", psi.ArgumentList);
-					message += $":{Environment.NewLine}{FFmpegPath} {args}";
+				if (shouldNormalize) {
+					Logger.Instance.Info($"FFmpeg reported a simple/complex filter conflict for still image '{settings.File}'. " +
+						$"Retrying once through a temporary PNG.{errOut}");
 				}
-				Logger.Instance.Info($"{message}{errOut}");
+				else {
+					string message = $"{((bytes == null) ? "ERROR: Failed to retrieve" : "WARNING: Problems while retrieving")} {(isGrayByte ? "graybytes" : "thumbnail")} from: {settings.File}";
+					if (extendedLogging) {
+						var args = string.Join(" ", psi.ArgumentList);
+						message += $":{Environment.NewLine}{FFmpegPath} {args}";
+					}
+					Logger.Instance.Info($"{message}{errOut}");
+				}
+			}
+			if (bytes == null &&
+				processHardwareMode is FFHardwareAccelerationMode.cuda or FFHardwareAccelerationMode.auto &&
+				TryDisableHardwareAccelerationAfterFailure(errOut, settings.File, processFailure, processHardwareMode)) {
+				settings.SoftwareDecodeOnly = true;
+				return GetThumbnail(settings, extendedLogging, cancellationToken);
+			}
+			if (shouldNormalize) {
+				return RetryThumbnailWithNormalizedPng(
+					settings,
+					cancellationToken,
+					NormalizeImageToPng,
+					(normalizedSettings, token) => GetThumbnailCore(
+						normalizedSettings, extendedLogging, token, allowNormalizationFallback: false));
 			}
 			return bytes;
 		}
-		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null) {
-			// Count missing up front so the TooDark check below compares against samples
-			// we actually extracted this run, not the total positions (which may already
-			// be partially cached from a prior scan).
+
+		internal static bool GetGrayBytesFromVideo(
+			FileEntry videoFile,
+			List<float> positions,
+			double maxSamplingDurationSeconds,
+			bool extendedLogging,
+			Action<int>? onSampleComplete = null,
+			CancellationToken cancellationToken = default) {
+			cancellationToken.ThrowIfCancellationRequested();
+			// Count missing up front to skip FFmpeg entirely when every requested position
+			// is already cached. TooDark is evaluated against every requested cached frame.
 			int missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
 			if (missingPositions == 0) {
 				for (int i = 0; i < positions.Count; i++)
 					onSampleComplete?.Invoke(i + 1);
-				return true;
+				return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
 			}
-
-			int tooDarkCounter = 0;
 
 			// Native batch path: open file + decoder + sws context once, walk all positions.
 			// The for-loop fallback below recreates them per position, so on a 4-position scan
 			// this avoids ~3x of the per-file FFmpeg setup cost.
-			if (ShouldUseNativeBinding && TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter, onSampleComplete)) {
-				if (tooDarkCounter == missingPositions) {
-					videoFile.Flags.Set(EntryFlags.TooDark);
-					Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
-					return false;
+			if (ShouldUseNativeBinding && TryGetGrayBytesFromVideoNativeBatch(
+				videoFile, positions, maxSamplingDurationSeconds,
+				onSampleComplete, cancellationToken)) {
+				return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
+			}
+
+			if (missingPositions is >= 2 and <= 5 && !ShouldUseNativeBinding &&
+				EffectiveHardwareAccelerationMode == FFHardwareAccelerationMode.none &&
+				SupportsIndependentSeeks(videoFile.mediaInfo)) {
+				var indices = new List<double>(missingPositions);
+				foreach (var sample in positions) {
+					double index = videoFile.GetGrayBytesIndex(sample, maxSamplingDurationSeconds);
+					if (!IsGrayBytesPositionCached(videoFile, index)) indices.Add(index);
 				}
-				return true;
+				var frames = TryVideoBatch(videoFile.Path, indices.ConvertAll(TimeSpan.FromSeconds),
+					gray: true, maxWidth: 0, cancellationToken);
+				if (frames != null) {
+					for (int i = 0; i < indices.Count; i++) {
+						cancellationToken.ThrowIfCancellationRequested();
+						PublishGrayBytesAndPHash(videoFile, indices[i], frames[i]);
+					}
+					for (int i = 0; i < positions.Count; i++) onSampleComplete?.Invoke(i + 1);
+					return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
+				}
 			}
 
 			// Re-count: the batch path may have populated some positions before throwing.
 			missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
 			if (missingPositions == 0)
-				return true;
+				return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
 
-			tooDarkCounter = 0;
 			for (int i = 0; i < positions.Count; i++) {
+				cancellationToken.ThrowIfCancellationRequested();
 				double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-				if (videoFile.grayBytes.ContainsKey(position)) {
+				if (IsGrayBytesPositionCached(videoFile, position)) {
 					onSampleComplete?.Invoke(i + 1);
 					continue;
 				}
@@ -596,23 +947,15 @@ namespace VDF.Core.FFTools {
 					File = videoFile.Path,
 					Position = TimeSpan.FromSeconds(position),
 					GrayScale = 1,
-				}, extendedLogging);
+				}, extendedLogging, cancellationToken);
 				if (data == null) {
 					videoFile.Flags.Set(EntryFlags.ThumbnailError);
 					return false;
 				}
-				if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-					tooDarkCounter++;
-				videoFile.grayBytes.Add(position, data);
-				videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
+				PublishGrayBytesAndPHash(videoFile, position, data);
 				onSampleComplete?.Invoke(i + 1);
 			}
-			if (tooDarkCounter == missingPositions) {
-				videoFile.Flags.Set(EntryFlags.TooDark);
-				Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
-				return false;
-			}
-			return true;
+			return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
 		}
 
 		private static List<string> TokenizeArgs(string args) {
@@ -643,7 +986,7 @@ namespace VDF.Core.FFTools {
 		/// position (ignored for images). FFmpeg does the scaling and encoding directly.
 		/// Returns null if extraction fails.
 		/// </summary>
-		public static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth = 0, bool extendedLogging = false, int jpegQuality = 0) {
+		public static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth = 0, bool extendedLogging = false, int jpegQuality = 0, CancellationToken cancellationToken = default) {
 			return GetThumbnail(new FfmpegSettings {
 				File = filePath,
 				Position = position,
@@ -651,8 +994,426 @@ namespace VDF.Core.FFTools {
 				Fullsize = (byte)(maxWidth == 0 ? 1 : 0),
 				MaxWidth = maxWidth,
 				JpegQuality = jpegQuality,
-			}, extendedLogging);
+			}, extendedLogging, cancellationToken);
 		}
+
+		/// <summary>
+		/// Extracts one frame as an exact-size 8-bit grayscale plane. Unlike the 32x32
+		/// comparison hash, this retains enough spatial detail for cross-resolution
+		/// provenance analysis. The caller supplies a cancellation token because these
+		/// frames are loaded interactively from the results UI.
+		/// </summary>
+		internal static async Task<byte[]?> ExtractGrayFrameAsync(
+			string filePath,
+			TimeSpan position,
+			int width,
+			int height,
+			CancellationToken cancellationToken = default) {
+			if (width <= 0 || height <= 0 || string.IsNullOrEmpty(FFmpegPath)) return null;
+			using var lease = await EnterHardwareDecoderAsync(cancellationToken).ConfigureAwait(false);
+			FFHardwareAccelerationMode processHardwareMode = EffectiveHardwareAccelerationMode;
+			int expectedBytes = checked(width * height);
+			var psi = new ProcessStartInfo {
+				FileName = FFmpegPath,
+				CreateNoWindow = true,
+				RedirectStandardInput = false,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+			psi.ArgumentList.Add("-hide_banner");
+			psi.ArgumentList.Add("-loglevel");
+			psi.ArgumentList.Add("error");
+			psi.ArgumentList.Add("-nostdin");
+			psi.ArgumentList.Add("-filter_threads");
+			psi.ArgumentList.Add("1");
+			psi.ArgumentList.Add("-threads");
+			psi.ArgumentList.Add("1");
+			AddHardwareAccelerationArgument(psi.ArgumentList);
+			psi.ArgumentList.Add("-ss");
+			psi.ArgumentList.Add(position.ToString(null, CultureInfo.InvariantCulture));
+			psi.ArgumentList.Add("-i");
+			psi.ArgumentList.Add(FFToolsUtils.LongPathFix(filePath));
+			psi.ArgumentList.Add("-vf");
+			psi.ArgumentList.Add($"scale={width}:{height}:flags=lanczos,setsar=1,format=gray");
+			psi.ArgumentList.Add("-frames:v");
+			psi.ArgumentList.Add("1");
+			psi.ArgumentList.Add("-threads");
+			psi.ArgumentList.Add("1");
+			psi.ArgumentList.Add("-f");
+			psi.ArgumentList.Add("rawvideo");
+			psi.ArgumentList.Add("-pix_fmt");
+			psi.ArgumentList.Add("gray");
+			psi.ArgumentList.Add("pipe:1");
+
+			using var process = new Process { StartInfo = psi };
+			using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			timeout.CancelAfter(TimeSpan.FromSeconds(30));
+			try {
+				process.Start();
+				Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
+				using var output = new MemoryStream(expectedBytes);
+				await process.StandardOutput.BaseStream.CopyToAsync(output, timeout.Token);
+				await process.WaitForExitAsync(timeout.Token);
+				string stderr = await stderrTask;
+				if (process.ExitCode != 0 || output.Length != expectedBytes) {
+					if (processHardwareMode != FFHardwareAccelerationMode.none &&
+						TryDisableHardwareAccelerationAfterFailure(stderr, filePath, attemptedMode: processHardwareMode))
+						return await ExtractGrayFrameAsync(
+							filePath, position, width, height, cancellationToken);
+					Logger.Instance.Info($"AI-upscale frame extraction failed for '{filePath}' at {position}: " +
+						$"exit={process.ExitCode}, bytes={output.Length}/{expectedBytes}. {stderr}");
+					return null;
+				}
+				return output.ToArray();
+			}
+			catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
+				Logger.Instance.Info($"AI-upscale frame extraction timed out for '{filePath}' at {position}.");
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				if (processHardwareMode is FFHardwareAccelerationMode.cuda or FFHardwareAccelerationMode.auto) {
+					DisableHardwareAccelerationForSession("CUDA extraction timeout", filePath);
+					return await ExtractGrayFrameAsync(
+						filePath, position, width, height, cancellationToken);
+				}
+				return null;
+			}
+			catch (OperationCanceledException) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				throw;
+			}
+			catch (Exception e) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				Logger.Instance.Info($"AI-upscale frame extraction failed for '{filePath}' at {position}: {e.Message}");
+				return null;
+			}
+		}
+
+		/// <summary>
+		/// Extracts several exact-size grayscale frames in one FFmpeg process. Each
+		/// timestamp is a separately seeked input, avoiding one process launch per
+		/// frame while retaining fast random access in long videos.
+		/// </summary>
+		public static async Task<List<byte[]>?> ExtractGrayFramesAsync(
+			string filePath,
+			IReadOnlyList<TimeSpan> positions,
+			int width,
+			int height,
+			CancellationToken cancellationToken = default) {
+			if (positions.Count == 0 || width <= 0 || height <= 0 || string.IsNullOrEmpty(FFmpegPath)) return null;
+			FFHardwareAccelerationMode processHardwareMode = EffectiveHardwareAccelerationMode;
+			if (processHardwareMode != FFHardwareAccelerationMode.none) {
+				// Each seeked input gets its own hardware decoder and surface pool. Keep
+				// the configured accelerator and sample positions, using one pool at a time.
+				var samples = new List<byte[]>(positions.Count);
+				foreach (var position in positions) {
+					cancellationToken.ThrowIfCancellationRequested();
+					var sample = await ExtractGrayFrameAsync(filePath, position, width, height, cancellationToken);
+					if (sample == null) return null;
+					samples.Add(sample);
+				}
+				return samples;
+			}
+			int frameBytes = checked(width * height);
+			int expectedBytes = checked(frameBytes * positions.Count);
+			var psi = new ProcessStartInfo {
+				FileName = FFmpegPath,
+				CreateNoWindow = true,
+				RedirectStandardInput = false,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+			psi.ArgumentList.Add("-hide_banner");
+			psi.ArgumentList.Add("-loglevel");
+			psi.ArgumentList.Add("error");
+			psi.ArgumentList.Add("-nostdin");
+			foreach (TimeSpan position in positions) {
+				// Each seek opens its own decoder. Bound each decoder independently.
+				psi.ArgumentList.Add("-threads");
+				psi.ArgumentList.Add("1");
+				AddHardwareAccelerationArgument(psi.ArgumentList);
+				psi.ArgumentList.Add("-ss");
+				psi.ArgumentList.Add(position.ToString(null, CultureInfo.InvariantCulture));
+				psi.ArgumentList.Add("-i");
+				psi.ArgumentList.Add(FFToolsUtils.LongPathFix(filePath));
+			}
+
+			var filter = new StringBuilder();
+			for (int index = 0; index < positions.Count; index++)
+				filter.Append(CultureInfo.InvariantCulture,
+					$"[{index}:v:0]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS," +
+					$"scale={width}:{height}:flags=lanczos,setsar=1,format=gray[v{index}];");
+			for (int index = 0; index < positions.Count; index++)
+				filter.Append($"[v{index}]");
+			filter.Append(CultureInfo.InvariantCulture, $"concat=n={positions.Count}:v=1:a=0[out]");
+			psi.ArgumentList.Add("-filter_complex_threads");
+			psi.ArgumentList.Add("1");
+			psi.ArgumentList.Add("-filter_complex");
+			psi.ArgumentList.Add(filter.ToString());
+			psi.ArgumentList.Add("-map");
+			psi.ArgumentList.Add("[out]");
+			psi.ArgumentList.Add("-frames:v");
+			psi.ArgumentList.Add(positions.Count.ToString(CultureInfo.InvariantCulture));
+			psi.ArgumentList.Add("-fps_mode");
+			psi.ArgumentList.Add("passthrough");
+			psi.ArgumentList.Add("-threads");
+			psi.ArgumentList.Add("1");
+			psi.ArgumentList.Add("-f");
+			psi.ArgumentList.Add("rawvideo");
+			psi.ArgumentList.Add("-pix_fmt");
+			psi.ArgumentList.Add("gray");
+			psi.ArgumentList.Add("pipe:1");
+
+			using var process = new Process { StartInfo = psi };
+			using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			timeout.CancelAfter(TimeSpan.FromSeconds(90));
+			try {
+				process.Start();
+				Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
+				using var output = new MemoryStream(expectedBytes);
+				await process.StandardOutput.BaseStream.CopyToAsync(output, timeout.Token);
+				await process.WaitForExitAsync(timeout.Token);
+				string stderr = await stderrTask;
+				if (process.ExitCode != 0 || output.Length != expectedBytes) {
+					if (processHardwareMode != FFHardwareAccelerationMode.none &&
+						TryDisableHardwareAccelerationAfterFailure(stderr, filePath, attemptedMode: processHardwareMode))
+						return await ExtractGrayFramesAsync(
+							filePath, positions, width, height, cancellationToken);
+					Logger.Instance.Info($"AI-upscale multi-frame extraction failed for '{filePath}': " +
+						$"exit={process.ExitCode}, bytes={output.Length}/{expectedBytes}. {stderr}");
+					return null;
+				}
+				byte[] bytes = output.ToArray();
+				var frames = new List<byte[]>(positions.Count);
+				for (int index = 0; index < positions.Count; index++) {
+					var frame = new byte[frameBytes];
+					Buffer.BlockCopy(bytes, index * frameBytes, frame, 0, frameBytes);
+					frames.Add(frame);
+				}
+				return frames;
+			}
+			catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
+				Logger.Instance.Info($"AI-upscale multi-frame extraction timed out for '{filePath}'.");
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				if (processHardwareMode is FFHardwareAccelerationMode.cuda or FFHardwareAccelerationMode.auto) {
+					DisableHardwareAccelerationForSession("CUDA extraction timeout", filePath);
+					return await ExtractGrayFramesAsync(
+						filePath, positions, width, height, cancellationToken);
+				}
+				return null;
+			}
+			catch (OperationCanceledException) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				throw;
+			}
+			catch (Exception e) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				Logger.Instance.Info($"AI-upscale multi-frame extraction failed for '{filePath}': {e.Message}");
+				return null;
+			}
+		}
+
+		/// <summary>
+		/// Extracts several BGRA frames in one process for durable review caches. The
+		/// caller can derive both grayscale comparison data and a colour contact sheet
+		/// from this single source-media pass. A concat-demuxer script is supplied on
+		/// stdin so FFmpeg has exactly one input and opens each seek window serially;
+		/// this avoids 21 simultaneous demuxer contexts hammering one mechanical disk.
+		/// </summary>
+		public static async Task<List<byte[]>?> ExtractBgraFramesAsync(
+			string filePath,
+			IReadOnlyList<TimeSpan> positions,
+			int width,
+			int height,
+			CancellationToken cancellationToken = default) {
+			if (positions.Count == 0 || width <= 0 || height <= 0 || string.IsNullOrEmpty(FFmpegPath)) return null;
+			int frameBytes = checked(width * height * 4);
+			int expectedBytes = checked(frameBytes * positions.Count);
+			var psi = new ProcessStartInfo {
+				FileName = FFmpegPath,
+				CreateNoWindow = true,
+				RedirectStandardInput = true,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				StandardInputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+			foreach (string argument in BuildBgraFrameArguments(positions.Count, width, height))
+				psi.ArgumentList.Add(argument);
+			string concatScript = BuildBgraConcatScript(filePath, positions);
+
+			using var process = new Process { StartInfo = psi };
+			using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			timeout.CancelAfter(TimeSpan.FromMinutes(5));
+			try {
+				process.Start();
+				Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
+				await process.StandardInput.WriteAsync(concatScript.AsMemory(), timeout.Token);
+				await process.StandardInput.FlushAsync(timeout.Token);
+				process.StandardInput.Close();
+				using var output = new MemoryStream(expectedBytes);
+				await process.StandardOutput.BaseStream.CopyToAsync(output, timeout.Token);
+				await process.WaitForExitAsync(timeout.Token);
+				string stderr = await stderrTask;
+				if (process.ExitCode != 0 || output.Length != expectedBytes) {
+					Logger.Instance.Info($"Deep-review frame extraction failed for '{filePath}': " +
+						$"exit={process.ExitCode}, bytes={output.Length}/{expectedBytes}. {stderr} " +
+						"Retrying with serial single-frame seeks.");
+					return await ExtractBgraFramesSerialAsync(
+						filePath, positions, width, height, cancellationToken);
+				}
+				byte[] bytes = output.ToArray();
+				var frames = new List<byte[]>(positions.Count);
+				for (int index = 0; index < positions.Count; index++) {
+					var frame = new byte[frameBytes];
+					Buffer.BlockCopy(bytes, index * frameBytes, frame, 0, frameBytes);
+					frames.Add(frame);
+				}
+				return frames;
+			}
+			catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
+				Logger.Instance.Info($"Deep-review frame extraction timed out for '{filePath}'.");
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				return await ExtractBgraFramesSerialAsync(
+					filePath, positions, width, height, cancellationToken);
+			}
+			catch (OperationCanceledException) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				throw;
+			}
+			catch (Exception e) {
+				try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+				Logger.Instance.Info($"Deep-review frame extraction failed for '{filePath}': {e.Message}. " +
+					"Retrying with serial single-frame seeks.");
+				return await ExtractBgraFramesSerialAsync(
+					filePath, positions, width, height, cancellationToken);
+			}
+		}
+
+		static async Task<List<byte[]>?> ExtractBgraFramesSerialAsync(
+			string filePath,
+			IReadOnlyList<TimeSpan> positions,
+			int width,
+			int height,
+			CancellationToken cancellationToken) {
+			int frameBytes = checked(width * height * 4);
+			var frames = new List<byte[]>(positions.Count);
+			foreach (TimeSpan position in positions) {
+				cancellationToken.ThrowIfCancellationRequested();
+				var psi = new ProcessStartInfo {
+					FileName = FFmpegPath,
+					CreateNoWindow = true,
+					RedirectStandardInput = false,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
+					WindowStyle = ProcessWindowStyle.Hidden
+				};
+				foreach (string argument in BuildSerialBgraFrameArguments(
+					filePath, position, width, height))
+					psi.ArgumentList.Add(argument);
+
+				using var process = new Process { StartInfo = psi };
+				using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+				timeout.CancelAfter(TimeSpan.FromMinutes(2));
+				try {
+					process.Start();
+					Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
+					using var output = new MemoryStream(frameBytes);
+					await process.StandardOutput.BaseStream.CopyToAsync(output, timeout.Token);
+					await process.WaitForExitAsync(timeout.Token);
+					string stderr = await stderrTask;
+					if (process.ExitCode != 0 || output.Length != frameBytes) {
+						Logger.Instance.Info($"Deep-review serial frame extraction failed for '{filePath}' " +
+							$"at {position}: exit={process.ExitCode}, bytes={output.Length}/{frameBytes}. {stderr}");
+						return null;
+					}
+					frames.Add(output.ToArray());
+				}
+				catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
+					try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+					Logger.Instance.Info(
+						$"Deep-review serial frame extraction timed out for '{filePath}' at {position}.");
+					return null;
+				}
+				catch (OperationCanceledException) {
+					try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+					throw;
+				}
+				catch (Exception ex) {
+					try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+					Logger.Instance.Info($"Deep-review serial frame extraction failed for '{filePath}' " +
+						$"at {position}: {ex.Message}");
+					return null;
+				}
+			}
+			return frames;
+		}
+
+		internal static IReadOnlyList<string> BuildBgraFrameArguments(int frameCount, int width, int height) {
+			if (frameCount <= 0) throw new ArgumentOutOfRangeException(nameof(frameCount));
+			if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
+			if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
+
+			return new[] {
+				"-hide_banner", "-loglevel", "error", "-nostdin",
+				// Decoder, simple filters and the raw-video encoder each stay single-threaded.
+				"-threads", "1",
+				"-protocol_whitelist", "file,pipe,crypto,data",
+				"-f", "concat", "-safe", "0", "-segment_time_metadata", "1", "-copyts",
+				// The concat demuxer is the only FFmpeg input. It opens the repeated source
+				// entries one after another instead of retaining one context per sample.
+				"-i", "pipe:0",
+				"-an", "-filter_threads", "1", "-filter_complex_threads", "1",
+				"-vf", $"select=concatdec_select,setpts=PTS-STARTPTS," +
+					$"fps=fps=1:start_time=0:round=near:eof_action=pass," +
+					$"scale={width}:{height}:flags=lanczos,setsar=1,format=bgra",
+				"-frames:v", frameCount.ToString(CultureInfo.InvariantCulture),
+				"-fps_mode", "passthrough", "-threads", "1",
+				"-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"
+			};
+		}
+
+		internal static IReadOnlyList<string> BuildSerialBgraFrameArguments(
+			string filePath, TimeSpan position, int width, int height) {
+			if (string.IsNullOrWhiteSpace(filePath))
+				throw new ArgumentException("A source path is required.", nameof(filePath));
+			if (position < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(position));
+			if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
+			if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
+			return new[] {
+				"-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
+				"-ss", position.ToString(null, CultureInfo.InvariantCulture),
+				"-i", FFToolsUtils.LongPathFix(filePath),
+				"-an", "-frames:v", "1", "-filter_threads", "1",
+				"-vf", $"scale={width}:{height}:flags=lanczos,setsar=1,format=bgra",
+				"-threads", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"
+			};
+		}
+
+		internal static string BuildBgraConcatScript(string filePath, IReadOnlyList<TimeSpan> positions) {
+			if (string.IsNullOrWhiteSpace(filePath)) throw new ArgumentException("A source path is required.", nameof(filePath));
+			if (positions.Count == 0) throw new ArgumentException("At least one position is required.", nameof(positions));
+
+			string escapedPath = EscapeFfconcatPath(FFToolsUtils.LongPathFix(Path.GetFullPath(filePath)));
+			var script = new StringBuilder("ffconcat version 1.0\n");
+			foreach (TimeSpan requestedPosition in positions) {
+				double startSeconds = Math.Max(0, requestedPosition.TotalSeconds);
+				double endSeconds = startSeconds + 1;
+				script.Append("file '").Append(escapedPath).Append("'\n");
+				script.Append(CultureInfo.InvariantCulture, $"inpoint {startSeconds:0.0000000}\n");
+				script.Append(CultureInfo.InvariantCulture, $"outpoint {endSeconds:0.0000000}\n");
+				// A fixed virtual duration gives the fps filter one output slot per seek
+				// window even when the last window reaches beyond the physical EOF.
+				script.Append("duration 1.0000000\n");
+			}
+			return script.ToString();
+		}
+
+		static string EscapeFfconcatPath(string path) => path.Replace("'", "'\\''", StringComparison.Ordinal);
 
 		/// <summary>Downscale-only fit into a maxDim x maxDim bounding box, preserving aspect ratio.</summary>
 		static Size ScaleToMaxWidth(Size source, int maxDim) {
@@ -670,7 +1431,13 @@ namespace VDF.Core.FFTools {
 		/// ffprobe call. Returns false when the native binding is unavailable or decoding
 		/// fails — callers fall back to the CLI path.
 		/// </summary>
-		internal static unsafe bool TryGetImageInfoAndGrayBytes(string path, out byte[]? grayBytes, out int width, out int height, bool extendedLogging) {
+		internal static unsafe bool TryGetImageInfoAndGrayBytes(
+			string path,
+			out byte[]? grayBytes,
+			out int width,
+			out int height,
+			bool extendedLogging,
+			CancellationToken cancellationToken = default) {
 			const int N = 32;
 			grayBytes = null;
 			width = 0;
@@ -678,10 +1445,12 @@ namespace VDF.Core.FFTools {
 			if (!ShouldUseNativeBinding)
 				return false;
 			try {
+				cancellationToken.ThrowIfCancellationRequested();
 				// Stills never benefit from HW decoders (and some HW paths reject them).
-				using var vsd = new VideoStreamDecoder(path);
+				using var vsd = new VideoStreamDecoder(path, cancellationToken: cancellationToken);
 				if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.Zero))
 					throw new Exception($"TryDecodeFrame failed for image '{path}'");
+				cancellationToken.ThrowIfCancellationRequested();
 
 				Size sourceSize = new(
 					srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width,
@@ -702,7 +1471,12 @@ namespace VDF.Core.FFTools {
 				height = sourceSize.Height;
 				return true;
 			}
+			catch (OperationCanceledException) {
+				throw;
+			}
 			catch (Exception e) {
+				if (cancellationToken.IsCancellationRequested)
+					throw new OperationCanceledException(cancellationToken);
 				if (extendedLogging)
 					Logger.Instance.Info($"Native image decode failed on '{path}', falling back to process mode. Exception: {e}");
 				return false;
@@ -715,7 +1489,9 @@ namespace VDF.Core.FFTools {
 		/// strips for the on-disk cache. Native binding preferred; falls back to an
 		/// FFmpeg process fed via stdin.
 		/// </summary>
-		public static unsafe byte[]? EncodeJpegFromBgra(byte[] bgra, int width, int height, int maxWidth = 0, int quality = 0) {
+		public static unsafe byte[]? EncodeJpegFromBgra(byte[] bgra, int width, int height, int maxWidth = 0, int quality = 0,
+			CancellationToken cancellationToken = default) {
+			cancellationToken.ThrowIfCancellationRequested();
 			if (bgra == null || width <= 0 || height <= 0 || bgra.Length < (long)width * height * 4)
 				return null;
 			if (quality <= 0) quality = DefaultJpegQuality;
@@ -778,19 +1554,14 @@ namespace VDF.Core.FFTools {
 			try {
 				process.Start();
 				using var ms = new MemoryStream();
-				// Write input and read output concurrently to avoid pipe-buffer deadlocks.
-				var readTask = process.StandardOutput.BaseStream.CopyToAsync(ms);
-				process.StandardInput.BaseStream.Write(bgra, 0, width * height * 4);
-				process.StandardInput.BaseStream.Flush();
-				process.StandardInput.Close();
-				readTask.Wait(TimeoutDuration);
-				if (!process.WaitForExit(TimeoutDuration))
-					throw new TimeoutException("FFmpeg timed out encoding JPEG from raw pixels.");
+				CopyOutputAndWaitForExit(process, ms, TimeSpan.FromMilliseconds(TimeoutDuration),
+					cancellationToken, bgra.AsMemory(0, checked(width * height * 4)));
 				if (process.ExitCode != 0)
 					throw new FFInvalidExitCodeException($"FFmpeg exited with: {process.ExitCode}");
 				byte[] jpeg = ms.ToArray();
 				return jpeg.Length > 0 ? jpeg : null;
 			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
 			catch (Exception e) {
 				Logger.Instance.Info($"BGRA->JPEG encode via FFmpeg process failed: {e.Message}");
 				try { if (!process.HasExited) process.Kill(); } catch { }

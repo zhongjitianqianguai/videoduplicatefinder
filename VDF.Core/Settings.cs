@@ -32,6 +32,8 @@ namespace VDF.Core {
 		public bool UseNativeFfmpegBinding;
 		public bool IncludeSubDirectories = true;
 		public bool IncludeImages = true;
+		/// <summary>Exclude videos whose file name ends with <c>_frames.mp4</c>.</summary>
+		public bool ExcludeGeneratedFrames = true;
 		public bool ExtendedFFToolsLogging;
 		public bool LogExcludedFiles;
 		public bool AlwaysRetryFailedSampling;
@@ -55,7 +57,7 @@ namespace VDF.Core {
 		public double DurationDifferenceMaxSeconds;
 		public double MaxSamplingDurationSeconds;
 
-		public int ThumbnailCount = 1;
+		public int ThumbnailCount = 5;
 		/// <summary>Maximum width in pixels for display thumbnails (0 = original resolution).</summary>
 		public int ThumbnailMaxWidth = 100;
 		public int MaxDegreeOfParallelism = 1;

@@ -28,7 +28,7 @@ namespace VDF.Core.FFTools {
 	/// audio fingerprint stored as an array of aggregated 1-second <c>uint</c> blocks.
 	/// </summary>
 	internal static class ChromaprintEngine {
-		private const int TimeoutMs = 30_000; // 30 seconds max for process exit after stream ends
+		private const int TimeoutMs = 30_000; // 30 seconds without PCM progress or for process exit after EOF
 		private const int TargetSampleRate = 11025;
 		private const int TargetChannels = 1;
 		// Read PCM in 32 KB chunks — keeps memory low while giving ChromaContext
@@ -41,9 +41,13 @@ namespace VDF.Core.FFTools {
 		/// Returns an empty array when the file has no usable audio.
 		/// </summary>
 		internal static uint[]? ExtractFingerprint(string filePath, bool extendedLogging, CancellationToken ct = default, Action<double>? onProgress = null) {
+			ct.ThrowIfCancellationRequested();
 			if (FfmpegEngine.UseNativeBinding) {
 				try {
 					return ExtractFingerprintNative(filePath, extendedLogging, ct, onProgress);
+				}
+				catch (OperationCanceledException) {
+					throw;
 				}
 				catch (Exception e) {
 					Logger.Instance.Info(
@@ -67,15 +71,14 @@ namespace VDF.Core.FFTools {
 				: FFmpeg.AutoGen.ffmpeg.AV_LOG_FATAL);
 			try {
 				using var decoder = new AudioStreamDecoder(filePath, TargetSampleRate, ct);
+				ct.ThrowIfCancellationRequested();
 				if (!decoder.HasAudioStream)
 					return Array.Empty<uint>();
 
 				var ctx = new ChromaContext();
 				ctx.Start();
 				int totalSamples = decoder.DecodeAll(samples => ctx.Feed(samples), ct, onProgress);
-
-				if (ct.IsCancellationRequested)
-					return null;
+				ct.ThrowIfCancellationRequested();
 
 				if (totalSamples < Chroma.FrameSize) // too short to fingerprint
 					return null;
@@ -89,6 +92,7 @@ namespace VDF.Core.FFTools {
 						$"samples={totalSamples}, blocks={result.Length}, " +
 						$"thread={Environment.CurrentManagedThreadId}");
 
+				ct.ThrowIfCancellationRequested();
 				return result;
 			}
 			finally {
@@ -149,12 +153,8 @@ namespace VDF.Core.FFTools {
 				bool hasLeftover = false;
 
 				while (true) {
-					if (ct.IsCancellationRequested) {
-						KillProcess(process);
-						return null;
-					}
-
-					int bytesRead = stream.Read(buf, 0, buf.Length);
+					int bytesRead = ReadChunkWithTimeout(stream, buf, ct,
+						TimeSpan.FromMilliseconds(TimeoutMs));
 					if (bytesRead <= 0) break;
 
 					totalBytes += bytesRead;
@@ -184,12 +184,10 @@ namespace VDF.Core.FFTools {
 					}
 				}
 
-				if (ct.IsCancellationRequested) {
-					KillProcess(process);
-					return null;
-				}
-
-				process.WaitForExit(TimeoutMs);
+				WaitForExitWithTimeout(process, ct, TimeSpan.FromMilliseconds(TimeoutMs));
+				ct.ThrowIfCancellationRequested();
+				if (process.ExitCode != 0)
+					throw new InvalidOperationException($"FFmpeg exited with: {process.ExitCode}");
 
 				if (extendedLogging && errOutput.Length > 0)
 					Logger.Instance.Info($"[ChromaprintEngine] {Path.GetFileName(filePath)}: {errOutput}");
@@ -205,11 +203,18 @@ namespace VDF.Core.FFTools {
 						$"process, total={sw!.ElapsedMilliseconds}ms, " +
 						$"pcm={totalBytes / 1024}KB, blocks={result.Length}");
 
+				ct.ThrowIfCancellationRequested();
 				return result;
 			}
 			catch (OperationCanceledException) {
 				KillProcess(process);
-				return null;
+				throw;
+			}
+			catch (TimeoutException) {
+				KillProcess(process);
+				ct.ThrowIfCancellationRequested();
+				// A temporarily stalled input is retryable, not a bad fingerprint.
+				throw;
 			}
 			catch (Exception ex) {
 				Logger.Instance.Info($"[ChromaprintEngine] Failed on '{filePath}': {ex.Message}");
@@ -218,10 +223,36 @@ namespace VDF.Core.FFTools {
 			}
 		}
 
+		internal static int ReadChunkWithTimeout(Stream stream, byte[] buffer, CancellationToken ct, TimeSpan timeout) =>
+			ReadChunkWithTimeoutAsync(stream, buffer, ct, timeout).GetAwaiter().GetResult();
+
+		static async Task<int> ReadChunkWithTimeoutAsync(Stream stream, byte[] buffer, CancellationToken ct, TimeSpan timeout) {
+			ct.ThrowIfCancellationRequested();
+			using var readCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+			Task<int> readTask = stream.ReadAsync(buffer.AsMemory(), readCancellation.Token).AsTask();
+			try {
+				return await readTask.WaitAsync(timeout, ct).ConfigureAwait(false);
+			}
+			catch (OperationCanceledException) {
+				readCancellation.Cancel();
+				throw;
+			}
+			catch (TimeoutException e) {
+				readCancellation.Cancel();
+				ct.ThrowIfCancellationRequested();
+				throw new TimeoutException($"FFmpeg made no PCM progress for {timeout}.", e);
+			}
+		}
+
+		internal static void WaitForExitWithTimeout(Process process, CancellationToken ct, TimeSpan timeout) {
+			ct.ThrowIfCancellationRequested();
+			process.WaitForExitAsync(ct).WaitAsync(timeout, ct).GetAwaiter().GetResult();
+		}
+
 		private static void KillProcess(Process process) {
 			try {
 				if (!process.HasExited)
-					process.Kill();
+					process.Kill(entireProcessTree: true);
 			}
 			catch { }
 		}

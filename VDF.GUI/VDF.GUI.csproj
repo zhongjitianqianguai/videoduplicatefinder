@@ -4,6 +4,9 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- A framework-dependent upgrade may share a directory with a previous self-contained release. -->
+    <AppHostDotNetSearch Condition="'$(RuntimeIdentifier)' == 'win-x64' and '$(PublishSingleFile)' == 'true' and '$(SelfContained)' == 'false' and '$(AppHostDotNetSearch)' == ''">EnvironmentVariable;Global</AppHostDotNetSearch>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Avalonia 12 compiles bindings by default; our views use reflection bindings
          without x:DataType. Keep the v11 behavior until views are annotated. -->
@@ -47,13 +50,20 @@
 <PackageReference Include="Avalonia.Desktop" Version="12.0.4" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.0.4" />
     <PackageReference Include="DynamicExpresso.Core" Version="2.19.3" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.10" />
     <PackageReference Include="ReactiveUI.Avalonia" Version="12.0.3" />
+    <!-- 3.119.4 can finalize a font stream during its native Read under GC pressure.
+         4.150.1 keeps it alive; keep every native backend on the same version. -->
+    <PackageReference Include="SkiaSharp" Version="4.150.1" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.150.1" />
+    <PackageReference Include="SkiaSharp.NativeAssets.WebAssembly" Version="4.150.1" />
     <PackageReference Include="System.CommandLine" Version="2.0.9" />
     <PackageReference Include="System.IO.Hashing" Version="10.0.9" />
     <PackageReference Include="Xaml.Behaviors.Avalonia" Version="12.0.0.1" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\VDF.Core\VDF.Core.csproj" />
+    <InternalsVisibleTo Include="VDF.IntegrationTests" />
   </ItemGroup>
   <ItemGroup>
     <AvaloniaResource Update="Assets\Locales\en.json">

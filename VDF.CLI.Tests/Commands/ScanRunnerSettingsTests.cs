@@ -41,7 +41,7 @@ public class ScanRunnerSettingsTests : IDisposable {
 	public void LoadOrCreateSettings_NullFile_ReturnsDefaults() {
 		var s = ScanRunner.LoadOrCreateSettings(null);
 
-		Assert.Equal(1, s.ThumbnailCount);
+		Assert.Equal(5, s.ThumbnailCount);
 		Assert.Equal(0d, s.MaxSamplingDurationSeconds);
 		Assert.False(s.IgnoreReadOnlyFolders);
 		Assert.Empty(s.IncludeList);
@@ -53,7 +53,7 @@ public class ScanRunnerSettingsTests : IDisposable {
 
 		var s = ScanRunner.LoadOrCreateSettings(fi);
 
-		Assert.Equal(1, s.ThumbnailCount);
+		Assert.Equal(5, s.ThumbnailCount);
 		Assert.False(s.IgnoreReadOnlyFolders);
 	}
 
@@ -64,7 +64,7 @@ public class ScanRunnerSettingsTests : IDisposable {
 		var s = ScanRunner.LoadOrCreateSettings(new FileInfo(_tempPath));
 
 		// Defaults preserved; warning is written to stderr by LoadOrCreateSettings.
-		Assert.Equal(1, s.ThumbnailCount);
+		Assert.Equal(5, s.ThumbnailCount);
 		Assert.False(s.IgnoreReadOnlyFolders);
 	}
 

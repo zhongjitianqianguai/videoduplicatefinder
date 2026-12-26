@@ -24,7 +24,9 @@ namespace VDF.CLI.Commands {
 			SharedOptions.AddScanOptions(cmd);
 
 			cmd.SetAction(async (parseResult, ct) => {
-				var engine = new ScanEngine();
+				var engine = new ScanEngine {
+					Settings = ScanRunner.LoadOrCreateSettings(parseResult.GetValue(SharedOptions.SettingsFile))
+				};
 				SharedOptions.ApplyToSettings(engine.Settings, parseResult);
 
 				if (engine.Settings.IncludeList.Count == 0) {

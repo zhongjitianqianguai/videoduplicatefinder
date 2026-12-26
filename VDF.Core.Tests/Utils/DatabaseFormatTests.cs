@@ -143,6 +143,7 @@ public class DatabaseFormatTests {
 			Assert.Equal(entry.Folder, other.Folder);
 			Assert.Equal(entry.FileSize, other.FileSize);
 			Assert.Equal(entry.DateCreated, other.DateCreated);
+			Assert.Equal(entry.FileCreationTimeUtc, other.FileCreationTimeUtc);
 			Assert.Equal(entry.DateModified, other.DateModified);
 			Assert.Equal(entry.Flags, other.Flags);
 			Assert.Equal(entry.AudioFingerprint, other.AudioFingerprint);
@@ -170,6 +171,8 @@ public class DatabaseFormatTests {
 			Assert.True(DatabaseUtils.LoadDatabase());
 			Assert.Equal(3, DatabaseUtils.Database.Count);
 
+			var migratedLegacyEntry = DatabaseUtils.Database.Single(e => e.Path.EndsWith("movie.mp4"));
+			Assert.Null(migratedLegacyEntry.FileCreationTimeUtc);
 			DatabaseUtils.SaveDatabase();
 
 			// File now starts with the new-format magic …
@@ -182,6 +185,7 @@ public class DatabaseFormatTests {
 			Assert.True(DatabaseUtils.LoadDatabase());
 			Assert.Equal(3, DatabaseUtils.Database.Count);
 			var a = DatabaseUtils.Database.Single(e => e.Path.EndsWith("movie.mp4"));
+			Assert.Null(a.FileCreationTimeUtc);
 			Assert.Equal(0xDEADBEEFCAFEBABEUL, a.PHashes[12.5]);
 			Assert.Equal(1024, a.grayBytes[12.5]!.Length);
 		}
@@ -192,4 +196,330 @@ public class DatabaseFormatTests {
 			try { Directory.Delete(dir, recursive: true); } catch { }
 		}
 	}
+
+	[Fact]
+	public void MemoryPack_RoundTrip_PersistsFilesystemStampSeparatelyFromDisplayDate() {
+		DateTime fileCreationTimeUtc = new(2020, 4, 5, 6, 7, 8, DateTimeKind.Utc);
+		DateTime exifDate = new(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+		var entry = new FileEntry {
+			Path = Path.Combine(Path.GetTempPath(), "photo.jpg"),
+			FileCreationTimeUtc = fileCreationTimeUtc,
+			DateCreated = exifDate,
+			DateModified = new DateTime(2021, 2, 3, 4, 5, 6, DateTimeKind.Utc),
+			FileSize = 1234,
+		};
+		entry.grayBytes[0] = new byte[] { 10, 20, 30 };
+		var wrapper = new DatabaseWrapper();
+		wrapper.Entries.Add(entry);
+
+		byte[] bin = MemoryPackSerializer.Serialize(wrapper);
+		var restored = MemoryPackSerializer.Deserialize<DatabaseWrapper>(bin)!;
+		var restoredEntry = Assert.Single(restored.Entries);
+
+		Assert.Equal(fileCreationTimeUtc, restoredEntry.FileCreationTimeUtc);
+		Assert.Equal(exifDate, restoredEntry.DateCreated);
+		Assert.Equal(entry.grayBytes[0], restoredEntry.grayBytes[0]);
+	}
+
+	[Fact]
+	public void MemoryPack_DeserializesPreviousFileEntryShapeWithoutFilesystemStamp() {
+		var previousEntry = new PreviousFileEntryShape {
+			Path = @"C:\vids\photo.jpg",
+			Folder = @"C:\vids",
+			Flags = EntryFlags.IsImage,
+			DateCreated = new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc),
+			DateModified = new DateTime(2021, 2, 3, 4, 5, 6, DateTimeKind.Utc),
+			FileSize = 1234,
+		};
+		previousEntry.grayBytes[0] = new byte[] { 10, 20, 30 };
+
+		byte[] oldPayload = MemoryPackSerializer.Serialize(previousEntry);
+		var restored = MemoryPackSerializer.Deserialize<FileEntry>(oldPayload)!;
+
+		Assert.Null(restored.FileCreationTimeUtc);
+		Assert.Equal(previousEntry.DateCreated, restored.DateCreated);
+		Assert.Equal(previousEntry.grayBytes[0], restored.grayBytes[0]);
+	}
+
+	[Fact]
+	public void ScanIdentity_PreservesCacheWhenExifDateDiffersFromFilesystemCreationTime() {
+		string dir = Path.Combine(Path.GetTempPath(), $"vdf-image-identity-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(dir);
+		string path = Path.Combine(dir, "photo.jpg");
+		try {
+			File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+			var fileInfo = new FileInfo(path);
+			var enumerated = new FileEntry(fileInfo);
+			DateTime exifDate = new(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+			var cachedGrayBytes = new byte[] { 11, 22, 33 };
+			var existing = new FileEntry(fileInfo) {
+				DateCreated = exifDate,
+				FileCreationTimeUtc = enumerated.FileCreationTimeUtc,
+			};
+			existing.grayBytes[0] = cachedGrayBytes;
+
+			var identity = ScanEngine.GetFileIdentity(existing);
+			Assert.Equal(enumerated.FileCreationTimeUtc, identity.FileCreationTimeUtc);
+			Assert.True(ScanEngine.HasSameFileIdentity(identity, enumerated));
+			Assert.True(ScanEngine.TryPreserveExistingFileEntry(existing, enumerated));
+			Assert.Same(cachedGrayBytes, existing.grayBytes[0]);
+			Assert.Equal(exifDate, existing.DateCreated);
+			Assert.Equal(enumerated.FileCreationTimeUtc, existing.FileCreationTimeUtc);
+
+			// A legacy row without a stamp can be promoted only when its old creation
+			// date agrees with the current filesystem stamp and the other identity fields.
+			var matchingLegacy = new FileEntry(fileInfo) { FileCreationTimeUtc = null };
+			var legacyCache = new byte[] { 44, 55, 66 };
+			matchingLegacy.grayBytes[0] = legacyCache;
+			Assert.True(ScanEngine.TryPreserveExistingFileEntry(matchingLegacy, enumerated));
+			Assert.Equal(enumerated.FileCreationTimeUtc, matchingLegacy.FileCreationTimeUtc);
+			Assert.Same(legacyCache, matchingLegacy.grayBytes[0]);
+
+			// A legacy EXIF row whose old creation date differs is ambiguous, so one
+			// rehash may replace it. Once stamped, later scans preserve the fresh cache.
+			var ambiguousLegacy = new FileEntry(fileInfo) {
+				DateCreated = exifDate,
+				FileCreationTimeUtc = null,
+			};
+			Assert.False(ScanEngine.TryPreserveExistingFileEntry(ambiguousLegacy, enumerated));
+			var rescannedWithExif = new FileEntry(fileInfo) {
+				DateCreated = exifDate,
+			};
+			var newCache = new byte[] { 77, 88, 99 };
+			rescannedWithExif.grayBytes[0] = newCache;
+			Assert.True(ScanEngine.TryPreserveExistingFileEntry(rescannedWithExif, enumerated));
+			Assert.Same(newCache, rescannedWithExif.grayBytes[0]);
+		}
+		finally {
+			Directory.Delete(dir, recursive: true);
+		}
+	}
+
+	[Fact]
+	public void DatabaseUtils_EmptyTempDatabase_FallsBackToMainDatabase() {
+		string dir = Path.Combine(Path.GetTempPath(), $"vdf-dbtemp-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(dir);
+		try {
+			DatabaseUtils.CustomDatabaseFolder = dir;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			DatabaseUtils.Database.Add(new FileEntry { Path = @"C:\videos\kept.mp4", FileSize = 1234 });
+			DatabaseUtils.SaveDatabase();
+
+			File.Create(Path.Combine(dir, "ScannedFiles_new.db")).Dispose();
+			DatabaseUtils.Database.Clear();
+
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: true));
+			var entry = Assert.Single(DatabaseUtils.Database);
+			Assert.Equal(@"C:\videos\kept.mp4", entry.Path);
+			Assert.False(File.Exists(Path.Combine(dir, "ScannedFiles_new.db")));
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			try { Directory.Delete(dir, recursive: true); } catch { }
+		}
+	}
+
+	[Fact]
+	public void DatabaseUtils_ReusesOwnSavedDatabaseUntilDiskChangesOrReloadIsForced() {
+		string dir = Path.Combine(Path.GetTempPath(), $"vdf-db-cache-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(dir);
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: false));
+			DatabaseUtils.Database.Add(new FileEntry { Path = Path.Combine(dir, "one.mp4"), FileSize = 123 });
+			DatabaseUtils.SaveDatabase();
+			var inMemory = DatabaseUtils.Database;
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: true));
+			Assert.Same(inMemory, DatabaseUtils.Database);
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: false));
+			Assert.NotSame(inMemory, DatabaseUtils.Database);
+
+			string main = Path.Combine(dir, "ScannedFiles.db");
+			string replacement = Path.Combine(dir, "replacement.db");
+			File.Copy(Asset("legacy-wrapper.db"), replacement);
+			File.Move(replacement, main, overwrite: true);
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: true));
+			Assert.Equal(3, DatabaseUtils.Database.Count);
+			var replaced = DatabaseUtils.Database;
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: true));
+			Assert.Same(replaced, DatabaseUtils.Database);
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(dir, recursive: true);
+		}
+	}
+
+	[Fact]
+	public void DatabaseUtils_ConditionalLoadUsesNewTemporaryDatabaseAndReloadsWhenItDisappears() {
+		string dir = Path.Combine(Path.GetTempPath(), $"vdf-db-cache-temp-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(dir);
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: false));
+			DatabaseUtils.Database.Add(new FileEntry { Path = Path.Combine(dir, "main.mp4"), FileSize = 123 });
+			DatabaseUtils.SaveDatabase();
+
+			string temporary = Path.Combine(dir, "ScannedFiles_new.db");
+			File.Copy(Asset("legacy-wrapper.db"), temporary);
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: true));
+			Assert.Equal(3, DatabaseUtils.Database.Count);
+			File.Delete(temporary);
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: true));
+			Assert.Equal(123, Assert.Single(DatabaseUtils.Database).FileSize);
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(dir, recursive: true);
+		}
+	}
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void DatabaseUtils_UnreadableDatabaseIsPreserved(bool temporary) {
+		if (!OperatingSystem.IsWindows()) return; // Requires Windows share-delete semantics.
+		string dir = Directory.CreateTempSubdirectory().FullName;
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: false));
+			var previous = DatabaseUtils.Database;
+			string path = Path.Combine(dir, temporary ? "ScannedFiles_new.db" : "ScannedFiles.db");
+			byte[] bytes = File.ReadAllBytes(Asset("legacy-wrapper.db"));
+			File.WriteAllBytes(path, bytes);
+			using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete))
+				Assert.False(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: false));
+			Assert.Same(previous, DatabaseUtils.Database);
+			Assert.Equal(bytes, File.ReadAllBytes(path));
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			Directory.Delete(dir, recursive: true);
+		}
+	}
+
+	[Fact]
+	public void DatabaseUtils_SaveFailure_ThrowsPersistenceException() {
+		string dir = Path.Combine(Path.GetTempPath(), $"vdf-dbfail-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(Path.Combine(dir, "ScannedFiles_new.db"));
+		try {
+			DatabaseUtils.CustomDatabaseFolder = dir;
+			DatabaseUtils.InvalidateDatabaseFolder();
+
+			var error = Assert.Throws<DatabaseSaveException>(DatabaseUtils.SaveDatabase);
+			Assert.IsAssignableFrom<IOException>(error);
+			Assert.NotNull(error.InnerException);
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			try { Directory.Delete(dir, recursive: true); } catch { }
+		}
+	}
+
+	[Fact]
+	public void ChangingDatabaseFolder_LoadsSelectedDatabaseAndClearsAnEmptyTarget() {
+		string root = Path.Combine(Path.GetTempPath(), $"vdf-dbswitch-{Guid.NewGuid():N}");
+		string first = Path.Combine(root, "first"), second = Path.Combine(root, "second");
+		Directory.CreateDirectory(first);
+		Directory.CreateDirectory(second);
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(first, onlyIfNeeded: true));
+			DatabaseUtils.Database.Add(new FileEntry { Path = Path.Combine(root, "first.mp4"), FileSize = 123 });
+			DatabaseUtils.SaveDatabase();
+			Assert.True(DatabaseUtils.LoadDatabase(second, onlyIfNeeded: true));
+			Assert.Empty(DatabaseUtils.Database);
+			DatabaseUtils.Database.Add(new FileEntry { Path = Path.Combine(root, "second.mp4"), FileSize = 456 });
+			DatabaseUtils.SaveDatabase();
+			Assert.True(DatabaseUtils.LoadDatabase(first, onlyIfNeeded: true));
+			Assert.Equal(123, Assert.Single(DatabaseUtils.Database).FileSize);
+			DatabaseUtils.ClearDatabase();
+			Assert.True(DatabaseUtils.LoadDatabase(second, onlyIfNeeded: true));
+			Assert.Equal(456, Assert.Single(DatabaseUtils.Database).FileSize);
+			Assert.Throws<DirectoryNotFoundException>(() => DatabaseUtils.LoadDatabase(
+				Path.Combine(root, "missing"), onlyIfNeeded: true));
+			Assert.Equal(456, Assert.Single(DatabaseUtils.Database).FileSize);
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(root, recursive: true);
+		}
+	}
+
+	[Fact]
+	public async Task Checkpoints_StayReadableDuringConcurrentCachePublication() {
+		string dir = Path.Combine(Path.GetTempPath(), $"vdf-dbconcurrent-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(dir);
+		using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+		using var started = new ManualResetEventSlim();
+		Task? publisher = null;
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(dir, onlyIfNeeded: false));
+			var entry = new FileEntry { Path = Path.Combine(dir, "sample.mp4") };
+			DatabaseUtils.Database.Add(entry);
+			byte[] frame = Enumerable.Repeat((byte)128, 1024).ToArray();
+			publisher = Task.Run(() => {
+				int index = 0;
+				while (!cancellation.IsCancellationRequested) {
+					lock (DatabaseUtils.SyncRoot) {
+						entry.grayBytes[index] = frame;
+						entry.PHashes[index] = (ulong)index;
+						entry.grayBytes.Remove(index - 64);
+						entry.PHashes.Remove(index - 64);
+						index++;
+					}
+					started.Set();
+					Thread.Yield();
+				}
+			});
+			Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+			for (int i = 0; i < 20; i++) DatabaseUtils.SaveDatabase();
+			cancellation.Cancel();
+			await publisher;
+			Assert.True(DatabaseUtils.LoadDatabase());
+			var loaded = Assert.Single(DatabaseUtils.Database);
+			Assert.NotEmpty(loaded.grayBytes);
+			Assert.Equal(loaded.grayBytes.Keys.Order(), loaded.PHashes.Keys.Order());
+		}
+		finally {
+			cancellation.Cancel();
+			if (publisher != null) await publisher;
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(dir, recursive: true);
+		}
+	}
+}
+
+[MemoryPackable(GenerateType.VersionTolerant)]
+internal partial class PreviousFileEntryShape {
+	[MemoryPackOrder(0)]
+	public string Path = string.Empty;
+	[MemoryPackOrder(1)]
+	public string Folder = string.Empty;
+	[MemoryPackOrder(2)]
+	public Dictionary<double, byte[]?> grayBytes = new();
+	[MemoryPackOrder(3)]
+	public MediaInfo? mediaInfo;
+	[MemoryPackOrder(4)]
+	public EntryFlags Flags;
+	[MemoryPackOrder(5)]
+	public DateTime DateCreated;
+	[MemoryPackOrder(6)]
+	public DateTime DateModified;
+	[MemoryPackOrder(7)]
+	public long FileSize;
+	[MemoryPackOrder(8)]
+	public Dictionary<double, ulong?> PHashes = new();
+	[MemoryPackOrder(9)]
+	public uint[]? AudioFingerprint;
 }

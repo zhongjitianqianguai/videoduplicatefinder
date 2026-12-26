@@ -25,6 +25,7 @@ using System.Reactive.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using Avalonia;
 using Avalonia.Collections;
 using Avalonia.Controls;
@@ -45,10 +46,15 @@ namespace VDF.GUI.ViewModels {
 		public ScanEngine Scanner { get; } = new();
 		public ObservableCollection<string> LogItems { get; } = new();
 		List<HashSet<string>> GroupBlacklist = new();
+		HashSet<PathPair> PairBlacklist = new();
+		DeepReviewDisplayIndex deepReviewIndex = DeepReviewDisplayIndex.Empty;
+		readonly SemaphoreSlim scanResultsExportGate = new(1, 1);
 		public string BackupScanResultsFile =>
 			Path.Combine(CoreUtils.ResolveDatabaseFolder(SettingsFile.Instance.CustomDatabaseFolder), "backup.scanresults");
 		public string BlacklistedGroupsFile =>
 			Path.Combine(CoreUtils.ResolveDatabaseFolder(SettingsFile.Instance.CustomDatabaseFolder), "BlacklistedGroups.json");
+		public string BlacklistedPairsFile =>
+			Path.Combine(CoreUtils.ResolveDatabaseFolder(SettingsFile.Instance.CustomDatabaseFolder), "BlacklistedPairs.json");
 
 		// Older builds wrote BlacklistedGroups.json next to the executable; current
 		// code keeps it alongside the rest of the per-user database state. Move
@@ -102,16 +108,36 @@ namespace VDF.GUI.ViewModels {
 		readonly DispatcherTimer scheduledScanTimer = new();
 		DateTime lastScheduledScanDate = DateTime.MinValue;
 		bool scheduledScanInProgress;
+		bool incrementalScanInProgress;
 		bool scheduleTimeInvalidNotified;
 
 		bool _IsScanning;
+		IDisposable? scanExclusionSubscription;
 		public bool IsScanning {
 			get => _IsScanning;
-			set => this.RaiseAndSetIfChanged(ref _IsScanning, value);
+			set {
+				if (_IsScanning == value) return;
+				scanExclusionSubscription?.Dispose();
+				scanExclusionSubscription = value ? WatchExclusions(Scanner, SettingsFile.Instance.Blacklists, HideExcludedProgress) : null;
+				ResetScanProgress();
+				if (value) TimeElapsed = TimeSpan.Zero.Format();
+				this.RaiseAndSetIfChanged(ref _IsScanning, value);
+			}
 		}
+
+		internal static IDisposable WatchExclusions(ScanEngine scanner, ObservableCollection<string> directories, Action? onAdded = null) {
+			void Changed(object? sender, NotifyCollectionChangedEventArgs e) {
+				if (e.NewItems == null) return;
+				scanner.LiveBlacklist = new(directories.ToArray());
+				onAdded?.Invoke();
+			}
+			directories.CollectionChanged += Changed;
+			return System.Reactive.Disposables.Disposable.Create(() => directories.CollectionChanged -= Changed);
+		}
+
 		string _IsBusyOverlayText = string.Empty;
 		public string IsBusyOverlayText {
-			get => _IsBusyOverlayText;
+			get => isLoadingDatabase && !_IsBusy ? App.Lang["Busy.LoadingDatabase"] : _IsBusyOverlayText;
 			set => this.RaiseAndSetIfChanged(ref _IsBusyOverlayText, value);
 		}
 		bool _IsReadyToCompare;
@@ -165,9 +191,15 @@ namespace VDF.GUI.ViewModels {
 			set => this.RaiseAndSetIfChanged(ref _ScanProgressValue, value);
 		}
 		bool _IsBusy;
+		bool isLoadingDatabase;
 		public bool IsBusy {
-			get => _IsBusy;
-			set => this.RaiseAndSetIfChanged(ref _IsBusy, value);
+			get => _IsBusy || isLoadingDatabase;
+			set {
+				if (_IsBusy == value) return;
+				this.RaiseAndSetIfChanged(ref _IsBusy, value);
+				if (isLoadingDatabase)
+					this.RaisePropertyChanged(nameof(IsBusyOverlayText));
+			}
 		}
 		int _ScanProgressMaxValue = 100;
 		public int ScanProgressMaxValue {
@@ -227,8 +259,8 @@ namespace VDF.GUI.ViewModels {
 		// BeginSelectionUndoBatch(); ungrouped changes (single checkbox clicks)
 		// become one step each.
 		const int MaxSelectionUndoSteps = 200;
-		readonly List<List<(DuplicateItemVM Item, bool OldChecked)>> selectionUndoStack = new();
-		List<(DuplicateItemVM Item, bool OldChecked)>? activeSelectionUndoBatch;
+		readonly List<List<SelectionChange>> selectionUndoStack = new();
+		List<SelectionChange>? activeSelectionUndoBatch;
 		bool suppressSelectionUndoRecording;
 
 		internal IDisposable BeginSelectionUndoBatch() {
@@ -246,7 +278,7 @@ namespace VDF.GUI.ViewModels {
 
 		void RecordCheckedChangeForUndo(DuplicateItemVM item) {
 			if (suppressSelectionUndoRecording) return;
-			var entry = (item, !item.Checked); // PropertyChanged fires after the change
+			var entry = SelectionChange.Capture(item, indexedResults != null) with { OldChecked = !item.Checked }; // PropertyChanged fires after the change
 			if (activeSelectionUndoBatch != null) {
 				activeSelectionUndoBatch.Add(entry);
 				return;
@@ -254,7 +286,7 @@ namespace VDF.GUI.ViewModels {
 			PushSelectionUndoStep(new() { entry });
 		}
 
-		void PushSelectionUndoStep(List<(DuplicateItemVM Item, bool OldChecked)> step) {
+		void PushSelectionUndoStep(List<SelectionChange> step) {
 			selectionUndoStack.Add(step);
 			if (selectionUndoStack.Count > MaxSelectionUndoSteps)
 				selectionUndoStack.RemoveAt(0);
@@ -268,8 +300,9 @@ namespace VDF.GUI.ViewModels {
 			try {
 				// Restore in reverse so items touched twice in one step end up
 				// at their original state.
-				for (int i = step.Count - 1; i >= 0; i--)
-					step[i].Item.Checked = step[i].OldChecked;
+				if (indexedResults is { } session) ApplyIndexedChecks(session, step, undo: true);
+				else for (int i = step.Count - 1; i >= 0; i--)
+					if (step[i].Item is { } row) row.Checked = step[i].OldChecked;
 			}
 			finally {
 				suppressSelectionUndoRecording = false;
@@ -314,6 +347,8 @@ namespace VDF.GUI.ViewModels {
 		public MainWindowVM() {
 			MigrateLegacyBlacklistLocation();
 			GroupBlacklist = BlacklistStore.Load(BlacklistedGroupsFile, msg => Logger.Instance.Info(msg));
+			PairBlacklist = PairBlacklistStore.Load(BlacklistedPairsFile, msg => Logger.Instance.Info(msg));
+			Scanner.PairBlacklist = PairBlacklist;
 			_FileType = TypeFilters[0];
 			Scanner.ScanAborted += Scanner_ScanAborted;
 			Scanner.ScanDone += Scanner_ScanDone;
@@ -386,7 +421,8 @@ namespace VDF.GUI.ViewModels {
 				new SortOrderOption("Group Total Size Descending",
 				DataGridSortDescription.FromComparer(new GroupTotalSizeComparer(this), ListSortDirection.Descending)),
 			};
-			_SortOrder = SortOrders[0];
+			// Show the largest duplicate groups first unless the user previously chose another order.
+			_SortOrder = SortOrders[16];
 			if (!string.IsNullOrEmpty(SettingsFile.Instance.LastSortOrder)) {
 				foreach (var order in SortOrders)
 					if (order.Name == SettingsFile.Instance.LastSortOrder) {
@@ -397,12 +433,29 @@ namespace VDF.GUI.ViewModels {
 
 			this.WhenAnyValue(vm => vm.FilterByPath)
 					.Throttle(TimeSpan.FromMilliseconds(500), RxSchedulers.MainThreadScheduler)
-						.Subscribe(_ => { RebuildSearchPathIndex(); view?.Refresh(); });
+					.Subscribe(_ => { if (!RefreshIndexedQuery()) { RebuildSearchPathIndex(); view?.Refresh(); } });
 		}
 
 		void Duplicates_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) {
+			if (bulkDuplicatesPublication) {
+				// Prepared rows already have their handlers installed off the UI thread.
+				if (e.Action == NotifyCollectionChangedAction.Reset) {
+					activeDuplicateItems.Clear();
+					duplicateRowsByGroup = new();
+					groupSortStatistics.Clear();
+					checkedCountByGroup.Clear();
+					DuplicatesCheckedCounter = 0;
+					DuplicatesCheckedSizeInternal = 0;
+					selectionUndoStack.Clear();
+				}
+				MirrorDuplicatesCollectionChange(e);
+				return;
+			}
+			UpdateGroupSortStatistics(e);
+			duplicateRowsByGroup.ApplyCollectionChange(Duplicates, e);
 			if (e.OldItems != null) {
 				foreach (INotifyPropertyChanged item in e.OldItems) {
+					activeDuplicateItems.Remove((DuplicateItemVM)item);
 					item.PropertyChanged -= DuplicateItemVM_PropertyChanged;
 					if (((DuplicateItemVM)item).Checked) {
 						DuplicatesCheckedCounter--;
@@ -413,6 +466,8 @@ namespace VDF.GUI.ViewModels {
 			}
 			if (e.NewItems != null) {
 				foreach (INotifyPropertyChanged item in e.NewItems) {
+					activeDuplicateItems.Add((DuplicateItemVM)item);
+					item.PropertyChanged -= DuplicateItemVM_PropertyChanged;
 					item.PropertyChanged += DuplicateItemVM_PropertyChanged;
 					// Items can arrive already checked (restored backups); count them
 					// so the counters and the per-group index stay accurate.
@@ -424,15 +479,23 @@ namespace VDF.GUI.ViewModels {
 				}
 			}
 			if (e.Action == NotifyCollectionChangedAction.Reset) {
+				activeDuplicateItems.Clear();
 				DuplicatesCheckedCounter = 0;
 				DuplicatesCheckedSizeInternal = 0;
 				checkedCountByGroup.Clear();
 				selectionUndoStack.Clear();
 			}
+			// Update live filter/sort statistics before notifying the bound snapshot source.
+			// Its view may synchronously sort and filter during the collection event.
+			MirrorDuplicatesCollectionChange(e);
 		}
 
 		void DuplicateItemVM_PropertyChanged(object? sender, PropertyChangedEventArgs e) {
+			if (sender is DuplicateItemVM indexed && activeDuplicateItems.Contains(indexed))
+				RememberIndexedRowEdit(indexed, e.PropertyName);
 			if (e.PropertyName != nameof(DuplicateItemVM.Checked) || sender == null) return;
+			if (!activeDuplicateItems.Contains((DuplicateItemVM)sender)) return;
+			checkedStateVersion++;
 			RecordCheckedChangeForUndo((DuplicateItemVM)sender);
 			if (((DuplicateItemVM)sender).Checked) {
 				DuplicatesCheckedCounter++;
@@ -472,7 +535,14 @@ namespace VDF.GUI.ViewModels {
 #pragma warning restore CS4014
 		}
 
-		void Scanner_FilesEnumerated(object? sender, EventArgs e) => ChangeIsBusyMessage();
+		void Scanner_FilesEnumerated(object? sender, EventArgs e) {
+			// Enumeration identifies video work without decoding anything. Stop
+			// synchronously here so GatherInfos cannot start with a missing component.
+			if (StopIfRefinementComponentMissing(Scanner, DeepReviewCliPath))
+				Dispatcher.UIThread.Post(async () => await MessageBoxService.Show(
+					$"自动精修组件 {Path.GetFileName(DeepReviewCliPath)} 不存在；请将同版本 CLI 放在 GUI 目录。尚未开始视频采样，增量任务已保留。"));
+			ChangeIsBusyMessage();
+		}
 
 		async void Scanner_DatabaseCleaned(object? sender, EventArgs e) {
 			IsBusy = false;
@@ -480,8 +550,38 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		public async Task<bool> SaveScanResults() {
+			// Closing during a shell operation or database flush must not export
+			// the old list before the successful subset is published.
+			if (pendingDeletion is { } completion) await completion.Task;
+			CancelResultWork();
+			indexedResults?.PathScan?.Cancel();
+			// Closing the GUI must also stop ordinary automatic AI-upscale sampling;
+			// otherwise its child FFmpeg process can outlive the window or overlap the
+			// next launch after a fast restart.
+			await CancelAutomaticAiUpscaleDetection();
+			// A close request must stop the hidden refinement process first. Its
+			// checkpoints remain on disk, so the next incremental scan can resume
+			// without committing a partial result list.
+			if (IsDeepReviewInProgress)
+				await CancelIncrementalDeepReviewAsync();
+			if (indexedResults is { } indexed) {
+				await StopThumbnailWorkAsync();
+				return await SaveIndexedResultsOnExitAsync(indexed);
+			}
+			if (preserveBackupUntilResultsPublished && Duplicates.Count == 0) {
+				await StopThumbnailWorkAsync();
+				// A pending or failed import has not replaced the current result set.
+				// Keep the prior backup intact when the window closes in this state.
+				abortPendingResultImport = true;
+				var provider = Utils.ThumbCacheHelpers.Provider;
+				if (provider != null)
+					try { await Task.Run(provider.FlushIndex); } catch { }
+				return true;
+			}
 			if (Duplicates.Count == 0 || !SettingsFile.Instance.AskToSaveResultsOnExit) {
+				await StopThumbnailWorkAsync();
 				try { Utils.ThumbCacheHelpers.Provider?.FlushIndex(); } catch { }
+				DeleteBackupScanResults();
 				return true;
 			}
 			MessageBoxButtons? result = await MessageBoxService.Show(App.Lang["Message.SaveResultsPrompt"],
@@ -489,27 +589,50 @@ namespace VDF.GUI.ViewModels {
 			if (result == null || result == MessageBoxButtons.Cancel) {
 				return false;
 			}
+			await StopThumbnailWorkAsync();
 			if (result != MessageBoxButtons.Yes) {
+				DeleteBackupScanResults();
 				return true;
 			}
-			await ExportScanResults(BackupScanResultsFile);
-			return true;
+			return await ExportScanResults(BackupScanResultsFile);
+		}
+
+		void DeleteBackupScanResults() {
+			try { File.Delete(BackupScanResultsFile); }
+			catch { /* preserve the previous best-effort close behavior */ }
 		}
 
 		public void RestoreBackupScanResults() {
 			if (File.Exists(BackupScanResultsFile))
-				ImportScanResultsIncludingThumbnails(BackupScanResultsFile);
+				_ = RestoreIndexedResultsAsync(BackupScanResultsFile);
+			else
+				LoadDatabase();
 		}
 
 		public async void LoadDatabase() {
-			IsBusy = true;
-			IsBusyOverlayText = "Loading database...";
-			bool success = await ScanEngine.LoadDatabase();
-			IsBusy = false;
-			if (!success) {
+			SetDatabaseLoading(true);
+			try { await EnsureConfiguredDatabase(); }
+			finally { SetDatabaseLoading(false); }
+		}
+
+		void SetDatabaseLoading(bool value) {
+			// The database and saved results load concurrently at startup.
+			isLoadingDatabase = value;
+			if (_IsBusy) return;
+			this.RaisePropertyChanged(nameof(IsBusyOverlayText));
+			this.RaisePropertyChanged(nameof(IsBusy));
+		}
+
+		internal static async Task<bool> EnsureConfiguredDatabase() {
+			try {
+				if (await ScanEngine.EnsureDatabaseLoaded(SettingsFile.Instance.CustomDatabaseFolder))
+					return true;
 				await MessageBoxService.Show(App.Lang["Message.LoadDatabaseFailed"]);
-				Environment.Exit(-1);
 			}
+			catch (Exception ex) {
+				await MessageBoxService.Show($"{App.Lang["Message.LoadDatabaseFailed"]}\n{ex.Message}");
+			}
+			return false;
 		}
 
 		void CheckScheduledScan() {
@@ -567,28 +690,64 @@ namespace VDF.GUI.ViewModels {
 			Dispatcher.UIThread.Post(() => StartScanCommand.Execute("FullScan").Subscribe());
 		}
 
+		string progressFile = string.Empty;
+
+		void ResetScanProgress() {
+			progressFile = ScanProgressText = string.Empty;
+			RemainingTime = "—";
+			ScanProgressValue = 0;
+			ScanProgressMaxValue = 100;
+		}
+
+		void HideExcludedProgress() {
+			if (progressFile.Length != 0 && Scanner.LiveBlacklist?.MatchesFile(progressFile) == true) {
+				progressFile = string.Empty;
+				ScanProgressText = VDF.Core.LanguageService.Instance.Get(Scanner.Settings.LanguageCode, "Scan.Stage.Skipped");
+			}
+		}
+
+		internal static string FormatScanProgress(ScanProgressChangedEventArgs e) {
+			if (string.IsNullOrEmpty(e.CurrentFile))
+				return e.MaxPosition > 0 && e.CurrentPosition > 0
+					? $"{e.CurrentStage}  {e.CurrentPosition:N0}/{e.MaxPosition:N0}" : e.CurrentStage;
+			if (string.IsNullOrEmpty(e.CurrentStage)) return e.CurrentFile;
+			return e.StageMax > 0
+				? $"{e.CurrentFile}  [{e.CurrentStage} {e.StageCurrent}/{e.StageMax}]" : $"{e.CurrentFile}  [{e.CurrentStage}]";
+		}
+
 		void Scanner_Progress(object? sender, ScanProgressChangedEventArgs e) =>
 			Dispatcher.UIThread.InvokeAsync(() => {
-				// Stage goes at the END — the status bar's TextBlock uses PrefixCharacterEllipsis,
-				// so trimming happens at the start (leading directory path) and the filename + stage stay visible.
-				string stageSuffix = string.IsNullOrEmpty(e.CurrentStage)
-					? string.Empty
-					: e.StageMax > 0 ? $"  [{e.CurrentStage} {e.StageCurrent}/{e.StageMax}]" : $"  [{e.CurrentStage}]";
-				ScanProgressText = e.CurrentFile + stageSuffix;
-				RemainingTime = e.Remaining.Format();
+				if (!IsScanning || IsDeepReviewInProgress) return;
+				progressFile = e.CurrentFile;
+				ScanProgressText = FormatScanProgress(e);
+				HideExcludedProgress();
+				RemainingTime = e.Remaining > TimeSpan.Zero ? e.Remaining.Format() : "—";
+				ScanProgressMaxValue = Math.Max(1, e.MaxPosition);
 				ScanProgressValue = e.CurrentPosition;
 				TimeElapsed = e.Elapsed.Format();
-				ScanProgressMaxValue = e.MaxPosition;
 			});
 
-		void Scanner_ScanAborted(object? sender, EventArgs e) =>
-			Dispatcher.UIThread.InvokeAsync(() => {
+		void Scanner_ScanAborted(object? sender, EventArgs e) {
+			var scanError = Scanner.LastScanError;
+			Dispatcher.UIThread.Post(async () => {
 				IsScanning = false;
+				IsPaused = false;
 				IsBusy = false;
-				IsReadyToCompare = false;
-				IsGathered = false;
+				if (scanError == null)
+					ScanProgressText = VDF.Core.LanguageService.Instance.Get(Scanner.Settings.LanguageCode, "Log.ScanAborted");
+				if (!incrementalScanInProgress) {
+					IsReadyToCompare = false;
+					IsGathered = false;
+				}
+				incrementalScanInProgress = false;
 				scheduledScanInProgress = false;
+				if (scanError != null) {
+					string message = string.Format(
+						App.Lang["Message.ScanFailed"], scanError.GetBaseException().Message);
+					await MessageBoxService.Show(message);
+				}
 			});
+		}
 
 		void Scanner_ScanDone(object? sender, EventArgs e) =>
 			Dispatcher.UIThread.InvokeAsync(() => {
@@ -596,31 +755,51 @@ namespace VDF.GUI.ViewModels {
 				IsBusy = false;
 				IsReadyToCompare = true;
 				IsGathered = true;
-				ScanProgressText = string.Empty;
-				RemainingTime = TimeSpan.Zero.Format();
-				ScanProgressValue = 0;
+				Scanner.PruneExcludedResults();
 				var completedScheduledScan = scheduledScanInProgress;
 				scheduledScanInProgress = false;
+				var completedIncrementalScan = incrementalScanInProgress;
+				incrementalScanInProgress = false;
 
 				var blacklistedGids = ComputeBlacklistedGroupIds(
 					Scanner.Duplicates.Select(d => (d.GroupId, d.Path)));
 				if (blacklistedGids.Count > 0)
 					Scanner.Duplicates.RemoveWhere(d => blacklistedGids.Contains(d.GroupId));
 
-				foreach (var item in Scanner.Duplicates)
-					Duplicates.Add(new DuplicateItemVM(item));
+				if (completedIncrementalScan) {
+					// Scanner.Duplicates contains only raw comparison candidates at this
+					// point. Keep them out of the curated list until the hidden CLI has
+					// completed its frame-based review and emitted Equivalent edges.
+					var rawCandidates = Scanner.Duplicates.ToList();
+					var affectedPaths = new HashSet<string>(Scanner.LastIncrementalPaths, PathComparer.ForCurrentPlatform);
+					affectedPaths.UnionWith(Scanner.LastRemovedPaths);
+					Logger.Instance.Info(
+						$"Incremental candidates held for deep review: candidates={rawCandidates.Count:N0}, " +
+						$"changed paths={Scanner.LastIncrementalPaths.Count:N0}, " +
+						$"removed paths={Scanner.LastRemovedPaths.Count:N0}.");
+					BeginIncrementalDeepReview(rawCandidates, affectedPaths);
+					return;
+				}
+				else {
+					foreach (var item in Scanner.Duplicates)
+						Duplicates.Add(new DuplicateItemVM(item));
 
-				if (SettingsFile.Instance.GeneratePreviewThumbnails) {
-					ShowThumbnailRetrievalProgressBar = true;
-					ThumbnailRetrievalProgressText = "Starting to retrieve thumbnails for preview";
-					Scanner.RetrieveThumbnails();
+					if (SettingsFile.Instance.GeneratePreviewThumbnails) {
+						ShowThumbnailRetrievalProgressBar = true;
+						ThumbnailRetrievalProgressText = "Starting to retrieve thumbnails for preview";
+						Scanner.RetrieveThumbnails();
+					}
 				}
 
 				BuildDuplicatesView();
+				if (!completedIncrementalScan) {
+					preserveBackupUntilResultsPublished = false;
+					abortPendingResultImport = false;
+				}
 				RebuildSearchPathIndex();
 				RefreshGroupStats();
 
-				if (SettingsFile.Instance.AutoApplySelectionPresetEnabled &&
+				if (!completedIncrementalScan && SettingsFile.Instance.AutoApplySelectionPresetEnabled &&
 					!string.IsNullOrEmpty(SettingsFile.Instance.AutoApplySelectionPreset)) {
 					var preset = SettingsFile.Instance.CustomSelectionPresets
 						.FirstOrDefault(p => p.Name == SettingsFile.Instance.AutoApplySelectionPreset);
@@ -637,7 +816,7 @@ namespace VDF.GUI.ViewModels {
 					_ = MessageBoxService.Show(App.Lang["Message.ScheduledScanCompleted"]);
 				}
 
-				if (SettingsFile.Instance.NotifyOnScanComplete) {
+				if (SettingsFile.Instance.NotifyOnScanComplete && !completedIncrementalScan) {
 					VDF.GUI.Utils.DesktopNotificationHelper.Notify(
 						App.Lang["Notification.ScanComplete.Title"],
 						string.Format(App.Lang["Notification.ScanComplete.Message"], TotalDuplicateGroups));
@@ -645,20 +824,16 @@ namespace VDF.GUI.ViewModels {
 			});
 
 		void BuildDuplicatesView() {
-			view = new DataGridCollectionView(Duplicates);
-			view.GroupDescriptions.Add(new DataGridPathGroupDescription($"{nameof(DuplicateItemVM.ItemInfo)}.{nameof(DuplicateItem.GroupId)}"));
-			// Rebuilding the view (rescan, import) previously dropped the active sort
-			// while the sort ComboBox kept displaying it.
-			if (_SortOrder.Sort != null)
-				view.SortDescriptions.Add(_SortOrder.Sort);
-			view.Filter += DuplicatesFilter;
-			GetDataGrid.ItemsSource = view;
-			TotalSizeRemovedInternal = 0;
+			var prepared = BuildPreparedDuplicatesView(Duplicates.ToArray(), CaptureViewConfiguration(),
+				duplicatesCollectionVersion, checkedStateVersion);
+			InstallPreparedView(prepared);
+			BindPreparedView(prepared, GetDataGrid);
 		}
 
 		static DataGrid GetDataGrid => ApplicationHelpers.MainWindow.FindControl<DataGrid>("dataGridGrouping")!;
 
 		void RefreshGroupStats() {
+			RebuildGroupSortStatistics();
 			TotalDuplicates = Duplicates.Count;
 			int groupCount = 0;
 			long totalSize = 0;
@@ -707,13 +882,17 @@ namespace VDF.GUI.ViewModels {
 			});
 		});
 
-		public ReactiveCommand<Unit, Unit> CleanDatabaseCommand => ReactiveCommand.Create(() => {
+		public ReactiveCommand<Unit, Unit> CleanDatabaseCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await EnsureConfiguredDatabase()) return;
 			IsBusy = true;
 			IsBusyOverlayText = App.Lang["Busy.CleaningDatabase"];
-			Scanner.CleanupDatabase();
+			try { await Scanner.CleanupDatabase(); }
+			catch (Exception ex) { await MessageBoxService.Show(ex.Message); }
+			finally { IsBusy = false; }
 		});
 
 		public ReactiveCommand<Unit, Unit> ClearDatabaseCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await EnsureConfiguredDatabase()) return;
 			MessageBoxButtons? dlgResult = await MessageBoxService.Show(
 				App.Lang["Message.ClearDatabaseWarning"],
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
@@ -723,10 +902,12 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		public static ReactiveCommand<Unit, Unit> EditDataBaseCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await EnsureConfiguredDatabase()) return;
 			DatabaseViewer dlg = new();
 			bool res = await dlg.ShowDialog<bool>(ApplicationHelpers.MainWindow);
 		});
 		public static ReactiveCommand<Unit, Unit> ImportDataBaseFromJsonCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await EnsureConfiguredDatabase()) return;
 			var result = await Utils.PickerDialogUtils.OpenFilePicker(new FilePickerOpenOptions() {
 				SuggestedStartLocation = await ApplicationHelpers.MainWindow.StorageProvider.TryGetFolderFromPathAsync(CoreUtils.CurrentFolder),
 				FileTypeFilter = [new FilePickerFileType("Json File") { Patterns = ["*.json"] }]
@@ -756,6 +937,7 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		async static void ExportDbToJson(JsonSerializerOptions options) {
+			if (!await EnsureConfiguredDatabase()) return;
 			var result = await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions() {
 				DefaultExtension = ".json",
 				FileTypeChoices = [new FilePickerFileType("Json Files") { Patterns = ["*.json"] }]
@@ -779,6 +961,7 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		public ReactiveCommand<Unit, Unit> ExportScanResultsToCsvCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await MaterializeIndexedResultsAsync()) return;
 			if (Duplicates.Count == 0) return;
 			var path = await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions() {
 				DefaultExtension = ".csv",
@@ -828,86 +1011,171 @@ namespace VDF.GUI.ViewModels {
 				}
 		}
 
-		// Accepts both the v1 envelope ({version, items}) and the legacy raw array
-		// shape produced by older builds. Returns the items list.
-		private static List<DuplicateItemVM> ReadScanResultsItems(JsonElement root) {
-			if (root.ValueKind == JsonValueKind.Array)
-				return root.Deserialize(GuiJsonFieldsContext.Default.ListDuplicateItemVM) ?? new();
-
-			if (root.ValueKind == JsonValueKind.Object &&
-				root.TryGetProperty("items", out var itemsEl) &&
-				itemsEl.ValueKind == JsonValueKind.Array) {
-				return itemsEl.Deserialize(GuiJsonFieldsContext.Default.ListDuplicateItemVM) ?? new();
+		internal static List<DuplicateItemVM> ReadScanResultsItems(ZipArchiveEntry entry) {
+			int token;
+			using (var prefix = new StreamReader(entry.Open(), System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: false)) {
+				do { token = prefix.Read(); }
+				while (token is ' ' or '\t' or '\r' or '\n');
 			}
 
-			throw new JsonException("Unknown scan results format");
+			// Reopen the ZIP entry so the serializer can read both formats incrementally.
+			using var stream = entry.Open();
+			var context = GuiJsonFieldsContext.Default;
+			return (token switch {
+				'[' => JsonSerializer.Deserialize(stream, context.ListDuplicateItemVM),
+				'{' => JsonSerializer.Deserialize(stream, context.ImportedScanResultsEnvelope)?.Items,
+				_ => null
+			}) ?? throw new JsonException("Unknown scan results format");
 		}
 
-		async Task ExportScanResults(string? path = null, bool includeThumbnails = true, int thumbMaxEdge = 160, System.Text.Json.Serialization.Metadata.JsonTypeInfo<ScanResultsEnvelope>? envelopeTypeInfo = null) {
+		internal static (ImportResultFilter.BlacklistFilterResult<DuplicateItemVM> Rows,
+			DeepReviewDisplayIndex ReviewIndex, Utils.ThumbPack Provider) ReadScanResultsPackage(
+			string path, string tempDirectoryPath, string[] blacklists) {
+			ImportResultFilter.BlacklistFilterResult<DuplicateItemVM>? rows = null;
+			var reviewIndex = DeepReviewDisplayIndex.Empty;
+			var provider = OpenIndexedPreviews(path, tempDirectoryPath, CancellationToken.None, zip => {
+				var entry = zip.GetEntry("scan.json") ?? throw new InvalidDataException("scan.json missing");
+				rows = blacklists.Length == 0
+					? new(ReadScanResultsItems(entry), 0, 0)
+					: ReadFilteredImportRows(entry, blacklists);
+				if (zip.GetEntry("review/pairs.jsonl") is { } reviewEntry) {
+					using var reviewStream = reviewEntry.Open();
+					reviewIndex = DeepReviewDisplayIndex.ReadJsonLines(reviewStream);
+				}
+			});
+			return (rows!, reviewIndex, provider);
+		}
+
+		static ImportResultFilter.BlacklistFilterResult<DuplicateItemVM> ReadFilteredImportRows(
+			ZipArchiveEntry entry, string[] blacklists) {
+			var exclusions = new ScanEngine.LiveExclusions(blacklists);
+			var affected = new HashSet<Guid>();
+			var retained = new List<DuplicateItemVM>();
+			int ignored = 0;
+			using var source = entry.Open();
+			foreach (var payload in ScanResultRowReader.ReadRows(source)) {
+				// Avoid creating reactive rows, thumbnail handlers and large review
+				// detail strings for paths excluded by the import snapshot.
+				var info = JsonSerializer.Deserialize(payload, PreviewInputContext.Default.PreviewInput)?.ItemInfo;
+				if (info?.Path is { Length: > 0 } path && MatchesExclusion(path)) {
+					affected.Add(info.GroupId);
+					ignored++;
+					continue;
+				}
+				retained.Add(JsonSerializer.Deserialize(payload, GuiJsonFieldsContext.Default.DuplicateItemVM)!);
+			}
+
+			// Groups need not occupy contiguous rows. Remove only singletons
+			// created by exclusions, leaving unrelated singletons as imported.
+			var counts = new Dictionary<Guid, int>();
+			foreach (var row in retained)
+				if (row?.ItemInfo is { } info && affected.Contains(info.GroupId))
+					counts[info.GroupId] = counts.GetValueOrDefault(info.GroupId) + 1;
+			int removed = retained.RemoveAll(row => row?.ItemInfo is { } info && counts.GetValueOrDefault(info.GroupId) == 1);
+			return new(retained, ignored, removed);
+
+			bool MatchesExclusion(string path) {
+				if (string.IsNullOrWhiteSpace(path)) return false;
+				try { return exclusions.MatchesFile(Path.GetFullPath(path)); }
+				catch (Exception ex) when (FileAvailability.IsUnavailableException(ex)) {
+					return exclusions.MatchesFile(path);
+				}
+			}
+		}
+
+		async Task<bool> ExportScanResults(string? path = null, bool includeThumbnails = true, int thumbMaxEdge = 160,
+			System.Text.Json.Serialization.Metadata.JsonTypeInfo<ScanResultsEnvelope>? envelopeTypeInfo = null,
+			List<DuplicateItemVM>? incrementalItems = null, Func<string, bool>? commitIncremental = null) {
 			path ??= await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions() {
 				SuggestedStartLocation = await ApplicationHelpers.MainWindow.StorageProvider.TryGetFolderFromPathAsync(CoreUtils.CurrentFolder),
 				DefaultExtension = includeThumbnails ? ".zip" : ".json",
 				FileTypeChoices = [new FilePickerFileType("Scan Results") { Patterns = [includeThumbnails ? "*.zip" : ".scanresults"] }]
 			});
 
-			if (string.IsNullOrEmpty(path)) return;
+			if (string.IsNullOrEmpty(path)) return false;
 
-			IsBusy = true;
-			IsBusyOverlayText = App.Lang["Busy.SavingScanResults"];
+			if (indexedResults is { } indexed && incrementalItems == null)
+				return await ExportIndexedResultsAsync(indexed, path, includeThumbnails,
+					ReferenceEquals(envelopeTypeInfo, GuiJsonFieldsPrettyContext.Default.ScanResultsEnvelope));
+
 			var dir = Path.GetDirectoryName(path)!;
 			var tmp = Path.Combine(dir, Path.GetFileName(path) + ".tmp");
+			bool success = false;
+			await scanResultsExportGate.WaitAsync();
 
 			try {
-				var snapshot = Duplicates.ToList();
-				var envelope = new ScanResultsEnvelope { Version = ScanResultsEnvelope.CurrentVersion, Items = snapshot };
+				var exportState = await Dispatcher.UIThread.InvokeAsync(() => {
+					IsBusy = true;
+					IsBusyOverlayText = App.Lang["Busy.SavingScanResults"];
+					return (Items: incrementalItems ?? Duplicates.ToList(), TempDirectory, Provider: Utils.ThumbCacheHelpers.Provider);
+				});
 
-				if (!includeThumbnails) {
-					await using var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
-					await JsonSerializer.SerializeAsync(fs, envelope, envelopeTypeInfo ?? GuiJsonFieldsContext.Default.ScanResultsEnvelope);
-				}
-				else {
-					await using var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
-					using var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false);
-					var jsonEntry = zip.CreateEntry("scan.json", CompressionLevel.NoCompression);
+				await Task.Run(() => {
+					var envelope = new ScanResultsEnvelope {
+						Version = ScanResultsEnvelope.CurrentVersion,
+						Items = exportState.Items
+					};
 
-					await using (var es = jsonEntry.Open()) {
-						await JsonSerializer.SerializeAsync(es, envelope, envelopeTypeInfo ?? GuiJsonFieldsContext.Default.ScanResultsEnvelope);
-						await es.FlushAsync();
+					if (!includeThumbnails) {
+						using var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024);
+						JsonSerializer.Serialize(fs, envelope, envelopeTypeInfo ?? GuiJsonFieldsContext.Default.ScanResultsEnvelope);
 					}
+					else {
+						using var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024);
+						using var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false);
+						var jsonEntry = zip.CreateEntry("scan.json", CompressionLevel.NoCompression);
+						using (var es = jsonEntry.Open())
+							JsonSerializer.Serialize(es, envelope, envelopeTypeInfo ?? GuiJsonFieldsContext.Default.ScanResultsEnvelope);
 
-					Utils.ThumbCacheHelpers.Provider?.FlushIndex();
+						exportState.Provider?.FlushIndex();
 
-					if (TempDirectory != null) {
-						var packPath = Path.Combine(TempDirectory.Path, "thumbs.pack");
-						var idxPath = Path.Combine(TempDirectory.Path, "thumbs.idx");
+						if (exportState.TempDirectory != null) {
+							var packPath = Path.Combine(exportState.TempDirectory.Path, "thumbs.pack");
+							var idxPath = Path.Combine(exportState.TempDirectory.Path, "thumbs.idx");
 
-						if (File.Exists(packPath) && Utils.ThumbCacheHelpers.Provider != null) {
-							var packEntry = zip.CreateEntry("thumbs.pack", CompressionLevel.NoCompression);
-							using var es = packEntry.Open();
-							Utils.ThumbCacheHelpers.Provider.CopyTo(es);
-						}
+							if (File.Exists(packPath) && exportState.Provider != null) {
+								var packEntry = zip.CreateEntry("thumbs.pack", CompressionLevel.NoCompression);
+								using var es = packEntry.Open();
+								exportState.Provider.CopyTo(es);
+							}
 
-						if (File.Exists(idxPath)) {
-							var idxEntry = zip.CreateEntry("thumbs.idx", CompressionLevel.NoCompression);
-							using var es = idxEntry.Open();
-							using var fs2 = File.OpenRead(idxPath);
-							fs2.CopyTo(es);
+							if (File.Exists(idxPath)) {
+								var idxEntry = zip.CreateEntry("thumbs.idx", CompressionLevel.NoCompression);
+								using var es = idxEntry.Open();
+								using var fs2 = File.OpenRead(idxPath);
+								fs2.CopyTo(es);
+							}
 						}
 					}
-				}
-
-				File.Move(tmp, path, overwrite: true);
+					if (commitIncremental == null)
+						File.Move(tmp, path, overwrite: true);
+				});
+				success = commitIncremental == null || await Dispatcher.UIThread.InvokeAsync(() => commitIncremental(tmp));
 			}
 			catch (Exception ex) {
-				IsBusy = false;
+				if (incrementalItems == null)
+					await Dispatcher.UIThread.InvokeAsync(() => { IsBusy = false; });
 				string error = string.Format(App.Lang["Message.ExportScanResultsFailed"], ex);
 				Logger.Instance.Info(error);
 				await MessageBoxService.Show(error);
 			}
 			finally {
-				try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
-				IsBusy = false;
+				try {
+					await Task.Run(() => {
+						try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* preserve the prior backup on failure */ }
+					});
+				}
+				finally {
+					try {
+						if (incrementalItems == null)
+							await Dispatcher.UIThread.InvokeAsync(() => { IsBusy = false; });
+					}
+					finally {
+						scanResultsExportGate.Release();
+					}
+				}
 			}
+			return success;
 		}
 
 		public ReactiveCommand<Unit, Unit> ImportScanResultsFromFileCommand => ReactiveCommand.CreateFromTask(async () => {
@@ -919,8 +1187,8 @@ namespace VDF.GUI.ViewModels {
 			ImportScanResultsIncludingThumbnails(result);
 		});
 
-		async void ImportScanResultsIncludingThumbnails(string? path = null) {
-			if (Duplicates.Count > 0) {
+		public async void ImportScanResultsIncludingThumbnails(string? path = null) {
+			if ((indexedResults?.Index.Totals.Rows ?? Duplicates.Count) > 0) {
 				MessageBoxButtons? result = await MessageBoxService.Show(App.Lang["Message.ImportScanResultsClearConfirm"], MessageBoxButtons.Yes | MessageBoxButtons.No);
 				if (result != MessageBoxButtons.Yes) return;
 			}
@@ -932,59 +1200,77 @@ namespace VDF.GUI.ViewModels {
 				});
 			}
 			if (string.IsNullOrEmpty(path)) return;
+			var importSnapshot = await Dispatcher.UIThread.InvokeAsync(() => {
+				preserveBackupUntilResultsPublished = true;
+				abortPendingResultImport = false;
+				return (
+					CollectionVersion: duplicatesCollectionVersion,
+					CheckedVersion: checkedStateVersion,
+					Blacklists: SettingsFile.Instance.Blacklists.ToArray(),
+					GroupBlacklist: GroupBlacklist.Select(group => new HashSet<string>(group, group.Comparer)).ToList(),
+					PairBlacklist: new HashSet<PathPair>(PairBlacklist),
+					ExcludeGeneratedFrames: SettingsFile.Instance.ExcludeGeneratedFrames);
+			});
+			Logger.Instance.Info($"Importing scan-results package: '{path}'");
 
+			Utils.ThumbPack? importedProvider = null;
+			TempDir? importTempDirectory = null;
+			bool published = false;
 			try {
-				using var stream = File.OpenRead(path);
-				IsBusy = true;
 				IsBusyOverlayText = App.Lang["Busy.ImportScanResults"];
+				IsBusy = true;
+				await StopThumbnailWorkAsync();
+				string importPath = path;
+				importTempDirectory = await Task.Run(() => TempExtractionManager.Register(new("VDF-")));
+				// Stored previews keep a read-only handle. All generated previews,
+				// index changes and compressed-entry fallback files stay in the temp folder.
+				var preparationStopwatch = Stopwatch.StartNew();
+				var imported = await Task.Run(() => ReadScanResultsPackage(importPath, importTempDirectory.Path,
+					importSnapshot.Blacklists));
+				importedProvider = imported.Provider;
+				var preparedItems = await Task.Run(() => PrepareImportedResultItems(imported.Rows.Items,
+					imported.ReviewIndex, importSnapshot.Blacklists, importSnapshot.GroupBlacklist,
+					importSnapshot.PairBlacklist, importSnapshot.ExcludeGeneratedFrames, filteredRows: imported.Rows));
+				if (imported.ReviewIndex.RecordCount > 0)
+					Logger.Instance.Info($"Loaded {imported.ReviewIndex.RecordCount:N0} deep-review pair score(s); " +
+						$"skipped {imported.ReviewIndex.SkippedRecords:N0} malformed record(s).");
+				preparationStopwatch.Stop();
+				Logger.Instance.Info($"Import package filters, deep-review summaries, and thumbnail index prepared " +
+					$"in background: rows={preparedItems.Items.Count:N0}, elapsed={preparationStopwatch.ElapsedMilliseconds:N0} ms.");
+				IsBusyOverlayText = string.Format(App.Lang["Busy.PreparingImportedResults"], preparedItems.Items.Count);
 
-				using var zip = ZipFile.OpenRead(path);
-				var json = zip.GetEntry("scan.json") ?? throw new Exception("scan.json missing");
-				// Parse and deserialize on a worker thread — large backups froze the UI (#789).
-				List<DuplicateItemVM> items = await Task.Run(() => {
-					using var js = json.Open();
-					using var doc = JsonDocument.Parse(js);
-					return ReadScanResultsItems(doc.RootElement);
-				});
-
-				int skipped = items.RemoveAll(it => it?.ItemInfo == null);
-				if (skipped > 0)
-					Logger.Instance.Info($"Skipped {skipped} corrupt scan result entries (missing ItemInfo)");
-				if (items.Count == 0)
-					throw new JsonException("All scan result entries were corrupt");
-
-				// Apply not-a-match blacklist; saved results may pre-date marks made just before a crash.
-				var importBlacklistedGids = ComputeBlacklistedGroupIds(
-					items.Select(i => (i.ItemInfo.GroupId, i.ItemInfo.Path)));
-				if (importBlacklistedGids.Count > 0) {
-					int removed = items.RemoveAll(i => importBlacklistedGids.Contains(i.ItemInfo.GroupId));
-					if (removed > 0)
-						Logger.Instance.Info($"Filtered out {removed} items in {importBlacklistedGids.Count} blacklisted groups during import");
+				PreparedDuplicatesView preparedView;
+				while (true) {
+					bool importWasAborted = await Dispatcher.UIThread.InvokeAsync(() => abortPendingResultImport);
+					if (importWasAborted) {
+						IsBusy = false;
+						return;
+					}
+					preparedView = await PrepareDuplicatesViewAsync(preparedItems.Items,
+						importSnapshot.CollectionVersion, importSnapshot.CheckedVersion);
+					var publishResult = await Dispatcher.UIThread.InvokeAsync(() => {
+						if (abortPendingResultImport) return (Published: false, Aborted: true);
+						return (Published: TryPublishImportedDuplicatesView(preparedView, imported.ReviewIndex,
+							importTempDirectory, importedProvider!, GetDataGrid), Aborted: false);
+					});
+					if (publishResult.Aborted) {
+						IsBusy = false;
+						return;
+					}
+					published = publishResult.Published;
+					if (published) break;
+					var currentVersions = await Dispatcher.UIThread.InvokeAsync(() =>
+						(CollectionVersion: duplicatesCollectionVersion, CheckedVersion: checkedStateVersion));
+					if (currentVersions.CollectionVersion != importSnapshot.CollectionVersion ||
+						currentVersions.CheckedVersion != importSnapshot.CheckedVersion)
+						throw new InvalidOperationException("The result list or selection changed during import; the import was cancelled to preserve those changes.");
+					// Filter or sort controls changed while the candidate was being built.
+					// Rebuild using the latest UI snapshot before publishing.
 				}
-
-				TempDirectory = TempExtractionManager.Register(new("VDF-"));
-
-				// Validate ZIP entry paths to prevent path traversal (Zip Slip)
-				foreach (var entryName in new[] { "thumbs.pack", "thumbs.idx" }) {
-					var entry = zip.GetEntry(entryName);
-					if (entry == null) continue;
-					string dest = Path.GetFullPath(Path.Combine(TempDirectory.Path, entryName));
-					if (!dest.StartsWith(Path.GetFullPath(TempDirectory.Path) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-						throw new InvalidOperationException($"ZIP entry '{entryName}' would extract outside target directory");
-					entry.ExtractToFile(dest, true);
-				}
-
-				Utils.ThumbCacheHelpers.SetActiveProvider(Utils.ThumbPack.Open(TempDirectory.Path));
-
-				Duplicates.Clear();
-				foreach (var item in items)
-					Duplicates.Add(item);
-
-				BuildDuplicatesView();
-				RefreshGroupStats();
+				Logger.Instance.Info($"Imported {preparedItems.Items.Count:N0} scan-result item(s) from '{path}'.");
 				IsBusy = false;
-				stream.Close();
 
+				_ = CleanupMissingImportedResultsAsync(preparedItems.Paths);
 				await PromptLoadMissingThumbnails();
 			}
 			catch (JsonException) {
@@ -999,6 +1285,147 @@ namespace VDF.GUI.ViewModels {
 				Logger.Instance.Info(error);
 				await MessageBoxService.Show(error);
 			}
+			finally {
+				if (!published && importTempDirectory != null &&
+					(importedProvider == null || !ReferenceEquals(Utils.ThumbCacheHelpers.Provider, importedProvider)))
+					await Task.Run(() => {
+						try { importedProvider?.Dispose(); } catch { }
+						importTempDirectory.Dispose();
+					});
+			}
+		}
+
+		internal static (List<DuplicateItemVM> Items, string[] Paths) PrepareImportedResultItems(
+			List<DuplicateItemVM> items,
+			DeepReviewDisplayIndex reviewIndex,
+			string[] blacklists,
+			List<HashSet<string>> groupBlacklist,
+			HashSet<PathPair> pairBlacklist,
+			bool excludeGeneratedFrames,
+			bool log = true,
+			bool forceRecluster = false,
+			ImportResultFilter.BlacklistFilterResult<DuplicateItemVM>? filteredRows = null) {
+			int skipped = items.RemoveAll(it => it?.ItemInfo == null);
+			if (log && skipped > 0)
+				Logger.Instance.Info($"Skipped {skipped} corrupt scan result entries (missing ItemInfo)");
+			if (items.Count == 0 && (filteredRows?.IgnoredRows ?? 0) == 0)
+				throw new JsonException("All scan result entries were corrupt");
+
+			// Restored results do not pass through ScanEngine's normal enumeration
+			// filters. Apply the captured import filters before missing-path cleanup.
+			var blacklistFilter = filteredRows ?? ImportResultFilter.FilterBlacklisted(
+				items,
+				blacklists,
+				item => item.ItemInfo.Path,
+				item => item.ItemInfo.GroupId,
+				ScanEngine.IsBlackListed);
+			items = blacklistFilter.Items;
+			if (log)
+				Logger.Instance.Info($"Import blacklist filter: ignored={blacklistFilter.IgnoredRows:N0}, " +
+					$"singleton={blacklistFilter.SingletonRowsRemoved:N0}.");
+
+			var blacklistedGroups = GroupBlacklistFilter.ComputeBlacklistedGroupIds(
+				items.Select(item => (item.ItemInfo.GroupId, item.ItemInfo.Path)), groupBlacklist);
+			if (blacklistedGroups.Count > 0) {
+				int removed = items.RemoveAll(item => blacklistedGroups.Contains(item.ItemInfo.GroupId));
+				if (log && removed > 0)
+					Logger.Instance.Info($"Filtered out {removed} items in {blacklistedGroups.Count} blacklisted groups during import");
+			}
+			int beforeGeneratedFramesFilter = items.Count;
+			items = GeneratedFramesFilter.RemoveGeneratedFramesAndAffectedSingletonGroups(
+				items,
+				item => item.ItemInfo.Path,
+				item => item.ItemInfo.GroupId,
+				excludeGeneratedFrames);
+			if (log && items.Count != beforeGeneratedFramesFilter)
+				Logger.Instance.Info($"Filtered out {beforeGeneratedFramesFilter - items.Count} generated-frame result item(s) during import");
+			items = ReclusterImportedItems(items, pairBlacklist, forceRecluster);
+			ApplyDeepReviewSummaries(items, reviewIndex);
+			var paths = items.Select(item => item.ItemInfo.Path).ToArray();
+			return (items, paths);
+		}
+
+		async Task CleanupMissingImportedResultsAsync(IReadOnlyCollection<string> importedPaths) {
+			if (importedPaths.Count == 0) return;
+			try {
+				Logger.Instance.Info($"Import missing-path check started: {importedPaths.Count:N0} unique path(s).");
+				var checkedResult = await Task.Run(() => ImportResultFilter.FindMissingPathsByRoot(
+					importedPaths,
+					Directory.Exists,
+					File.Exists,
+					(root, completed, total) => Logger.Instance.Info(
+						$"Import missing-path progress: root {completed:N0}/{total:N0} ({root})")));
+
+				int removedRows = 0;
+				int singletonRowsRemoved = 0;
+				if (checkedResult.MissingPaths.Count > 0)
+					await Dispatcher.UIThread.InvokeAsync(() => {
+						var missingPaths = checkedResult.MissingPaths;
+						using var refresh = view?.DeferRefresh();
+						for (int i = Duplicates.Count - 1; i >= 0; i--) {
+							if (!missingPaths.Contains(Duplicates[i].ItemInfo.Path)) continue;
+							Duplicates.RemoveAt(i);
+							removedRows++;
+						}
+
+						int beforeSingletonCleanup = Duplicates.Count;
+						DropSingletonGroups();
+						singletonRowsRemoved = beforeSingletonCleanup - Duplicates.Count;
+						RefreshGroupStats();
+						view?.Refresh();
+					});
+
+				Logger.Instance.Info(
+					$"Import missing-path check completed: checked={checkedResult.PathsChecked:N0}, " +
+					$"missing={checkedResult.MissingPaths.Count:N0}, " +
+					$"unavailable roots kept={checkedResult.UnavailableRoots:N0}, " +
+					$"rows removed={removedRows:N0}, singleton={singletonRowsRemoved:N0}.");
+				if (checkedResult.MissingPaths.Count > 0 && SettingsFile.Instance.BackupAfterListChanged)
+					await ExportScanResults(BackupScanResultsFile);
+			}
+			catch (Exception ex) {
+				Logger.Instance.Info($"Import missing-path check failed: {ex}");
+			}
+		}
+
+		static void ApplyDeepReviewSummaries(
+			List<DuplicateItemVM> items,
+			DeepReviewDisplayIndex index) {
+			if (index.RecordCount == 0) return;
+			foreach (DuplicateItemVM item in items) {
+				item.ItemInfo.ClearDeepReviewSummary();
+			}
+
+			foreach (IGrouping<Guid, DuplicateItemVM> group in items.GroupBy(item => item.ItemInfo.GroupId)) {
+				var groupPaths = new HashSet<string>(
+					group.Select(item => item.ItemInfo.Path), PathComparer.ForCurrentPlatform);
+				foreach (DuplicateItemVM item in group) {
+					DeepReviewItemDisplaySummary? summary = index.Summarize(item.ItemInfo.Path, groupPaths);
+					if (summary == null) continue;
+					item.ItemInfo.DeepReviewKind = summary.Kind;
+					item.ItemInfo.DeepReviewConfidence = summary.Confidence;
+					item.ItemInfo.DeepReviewPairCount = summary.Pairs.Count;
+					item.ItemInfo.DeepReviewDetails = FormatDeepReviewDetails(item.ItemInfo.Path, summary.Pairs);
+				}
+			}
+		}
+
+		static string FormatDeepReviewDetails(
+			string currentPath,
+			IReadOnlyList<DeepReviewPairDisplayRecord> pairs) {
+			var builder = new StringBuilder();
+			foreach (DeepReviewPairDisplayRecord pair in pairs) {
+				if (builder.Length > 0) builder.AppendLine().AppendLine();
+				string label = DuplicateItemVM.GetDeepReviewKindLabel(pair.DisplayKind);
+				if (pair.IsCompleted && pair.Confidence is double confidence)
+					label = string.Format(App.Lang["DeepReview.Display.Score"], label, confidence * 100d);
+				string otherPath = pair.OtherPath(currentPath);
+				string otherName = Path.GetFileName(otherPath);
+				builder.Append(string.Format(App.Lang["DeepReview.Tooltip.Pair"], otherName, label));
+				if (!string.IsNullOrWhiteSpace(pair.Reason))
+					builder.AppendLine().Append(pair.Reason);
+			}
+			return builder.ToString();
 		}
 
 		/// <summary>
@@ -1010,7 +1437,7 @@ namespace VDF.GUI.ViewModels {
 			if (string.IsNullOrEmpty(item.ThumbnailKey)) return true;
 			var provider = Utils.ThumbCacheHelpers.Provider;
 			if (provider == null) return true;
-			return !provider.TryGetEntry(item.ThumbnailKey, out _, out var len) || len <= 0;
+			return !provider.TryGetReadableEntry(item.ThumbnailKey, out _, out _);
 		}
 
 		/// <summary>
@@ -1018,7 +1445,9 @@ namespace VDF.GUI.ViewModels {
 		/// to generate the missing previews in one pass instead of leaving rows blank (issue #775).
 		/// </summary>
 		async Task PromptLoadMissingThumbnails() {
-			var missing = Duplicates.Where(IsThumbnailMissing).ToList();
+			var snapshot = Duplicates.ToArray();
+			var missing = await Task.Run(() => snapshot.Where(IsThumbnailMissing).ToList());
+			missing.RemoveAll(item => !activeDuplicateItems.Contains(item) || !IsThumbnailMissing(item));
 			if (missing.Count == 0) return;
 
 			MessageBoxButtons? result = await MessageBoxService.Show(
@@ -1031,6 +1460,17 @@ namespace VDF.GUI.ViewModels {
 			try {
 				SyncCoreSettings();
 				await Scanner.RetrieveThumbnailsForItems(missing.Select(d => d.ItemInfo));
+				if (SettingsFile.Instance.BackupAfterListChanged) {
+					var provider = Utils.ThumbCacheHelpers.Provider;
+					bool hasLoadedThumbnail = provider != null && missing.Any(item => {
+						if (item.ItemInfo.ThumbnailWidth <= 0 ||
+							!File.Exists(item.ItemInfo.Path) ||
+							string.IsNullOrEmpty(item.ThumbnailKey)) return false;
+						return provider.TryGetEntry(item.ThumbnailKey, out _, out int length) && length > 0;
+					});
+					if (hasLoadedThumbnail)
+						await ExportScanResults(BackupScanResultsFile);
+				}
 			}
 			finally {
 				IsBusy = false;
@@ -1205,7 +1645,9 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		public ReactiveCommand<Unit, Unit> RenameFileCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await MaterializeIndexedResultsAsync()) return;
 			if (GetSelectedDuplicateItem() is not DuplicateItemVM currentItem) return;
+			if (!await EnsureConfiguredDatabase()) return;
 			if (!File.Exists(currentItem.ItemInfo.Path)) {
 				await MessageBoxService.Show(App.Lang["Message.FileNoLongerExists"]);
 				return;
@@ -1227,16 +1669,22 @@ namespace VDF.GUI.ViewModels {
 				newName = FileUtils.SafePathCombine(fi.DirectoryName!, newName + fi.Extension);
 			}
 			try {
-				ScanEngine.GetFromDatabase(currentItem.ItemInfo.Path, out var dbEntry);
-				fi.MoveTo(newName, true);
-				ScanEngine.UpdateFilePathInDatabase(newName, dbEntry!);
-				currentItem.ItemInfo.Path = newName;
+				RenameResultFile(Duplicates, currentItem.ItemInfo.Path, newName);
 				ScanEngine.SaveDatabase();
 			}
 			catch (Exception e) {
 				await MessageBoxService.Show(e.Message);
 			}
 		});
+
+		internal static void RenameResultFile(IEnumerable<DuplicateItemVM> rows, string oldPath, string newPath) {
+			ScanEngine.GetFromDatabase(oldPath, out var dbEntry);
+			File.Move(oldPath, newPath, overwrite: true);
+			foreach (var row in rows.Where(row => PathComparer.ForCurrentPlatform.Equals(row.ItemInfo.Path, oldPath)))
+				row.ItemInfo.Path = newPath;
+			if (dbEntry != null)
+				ScanEngine.UpdateFilePathInDatabase(newPath, dbEntry);
+		}
 
 		public ReactiveCommand<Unit, Unit> ToggleCheckboxCommand => ReactiveCommand.Create(() => {
 			using var _ = BeginSelectionUndoBatch();
@@ -1355,11 +1803,12 @@ Non-Windows setup:
 		}
 
 		public ReactiveCommand<string, Unit> StartScanCommand => ReactiveCommand.CreateFromTask(async (string command) => {
+			bool isIncrementalScan = command == "IncrementalScan";
 			if (!string.IsNullOrEmpty(SettingsFile.Instance.CustomDatabaseFolder) && !Directory.Exists(SettingsFile.Instance.CustomDatabaseFolder)) {
 				await MessageBoxService.Show(App.Lang["Message.CustomDatabaseFolderMissing"]);
 				return;
 			}
-			if (Duplicates.Count > 0) {
+			if (!isIncrementalScan && (indexedResults?.Index.Totals.Rows ?? Duplicates.Count) > 0) {
 				if (await MessageBoxService.Show(App.Lang["Message.DiscardResultsPrompt"], MessageBoxButtons.Yes | MessageBoxButtons.No) != MessageBoxButtons.Yes) {
 					return;
 				}
@@ -1419,22 +1868,48 @@ Non-Windows setup:
 				if (await MessageBoxService.Show(App.Lang["Message.RescanConfirm"], MessageBoxButtons.Yes | MessageBoxButtons.No) != MessageBoxButtons.Yes)
 					return;
 				break;
+			case "IncrementalScan":
+				isFreshScan = true;
+				break;
 			default:
 				await MessageBoxService.Show(App.Lang["Message.CommandNotImplemented"]);
-				break;
+				return;
 			}
 
-			Duplicates.Clear();
+			IsBusy = true;
+			await StopThumbnailWorkAsync();
+			if (!isIncrementalScan) await EndIndexedResultsAsync();
+			else if (indexedResults is { } baseline) {
+				// Keep the published pages and disk snapshot alive for the delta commit.
+				baseline.PendingQuery?.Cancel();
+				baseline.PathScan?.Cancel();
+			}
 
-			TempDirectory = TempExtractionManager.Register(new("VDF-"));
-			Utils.ThumbCacheHelpers.SetActiveProvider(Utils.ThumbPack.Open(TempDirectory.Path));
+			// Visible result rows can have an automatic AI-upscale FFmpeg job in flight.
+			// Stop it before a scan configures and starts its own decoder workload; the
+			// two previously overlapped and could destabilize the CUDA driver.
+			ChangeIsBusyMessage();
+			IsBusy = true;
+			await CancelAutomaticAiUpscaleDetection();
+
+			Scanner.LiveBlacklist = null;
+			incrementalScanInProgress = isIncrementalScan;
+			if (!isIncrementalScan) {
+				deepReviewIndex = DeepReviewDisplayIndex.Empty;
+				Duplicates.Clear();
+
+				TempDirectory = TempExtractionManager.Register(new("VDF-"));
+				Utils.ThumbCacheHelpers.SetActiveProvider(Utils.ThumbPack.Open(TempDirectory.Path));
+			}
 
 			IsScanning = true;
-			IsReadyToCompare = false;
-			IsGathered = false;
-			TotalDuplicateGroups = 0;
-			TotalDuplicates = 0;
-			TotalDuplicatesSize = string.Empty;
+			if (!isIncrementalScan) {
+				IsReadyToCompare = false;
+				IsGathered = false;
+				TotalDuplicateGroups = 0;
+				TotalDuplicates = 0;
+				TotalDuplicatesSize = string.Empty;
+			}
 
 			SettingsFile.SaveSettings();
 			SyncCoreSettings();
@@ -1442,13 +1917,22 @@ Non-Windows setup:
 			ChangeIsBusyMessage();
 			IsBusy = true;
 
-			if (isFreshScan) {
+			if (isIncrementalScan) {
+				Scanner.StartIncrementalSearch();
+			}
+			else if (isFreshScan) {
 				Scanner.StartSearch();
 			}
 			else {
 				Scanner.StartCompare();
 			}
 		}, CanStartScan);
+
+		async Task StopThumbnailWorkAsync() {
+			await Scanner.CancelThumbnailWorkAsync();
+			ShowThumbnailRetrievalProgressBar = false;
+			ThumbnailRetrievalProgressText = string.Empty;
+		}
 
 		IObservable<bool> CanStartScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
@@ -1465,6 +1949,7 @@ Non-Windows setup:
 		void SyncCoreSettings() {
 			Scanner.Settings.IncludeSubDirectories = SettingsFile.Instance.IncludeSubDirectories;
 			Scanner.Settings.IncludeImages = SettingsFile.Instance.IncludeImages;
+			Scanner.Settings.ExcludeGeneratedFrames = SettingsFile.Instance.ExcludeGeneratedFrames;
 			Scanner.Settings.GeneratePreviewThumbnails = SettingsFile.Instance.GeneratePreviewThumbnails;
 			Scanner.Settings.IgnoreReadOnlyFolders = SettingsFile.Instance.IgnoreReadOnlyFolders;
 			Scanner.Settings.IgnoreReparsePoints = SettingsFile.Instance.IgnoreReparsePoints;
@@ -1529,7 +2014,8 @@ Non-Windows setup:
 
 		IObservable<bool> CanPauseScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
-			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, (a, b) => a && !b);
+			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, x => x.IsDeepReviewInProgress,
+				(scanning, paused, reviewing) => scanning && !paused && !reviewing);
 		}
 
 		public ReactiveCommand<Unit, Unit> ResumeScanCommand => ReactiveCommand.Create(() => {
@@ -1539,47 +2025,44 @@ Non-Windows setup:
 
 		IObservable<bool> CanResumeScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
-			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, (a, b) => a && b);
+			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsPaused, x => x.IsDeepReviewInProgress,
+				(scanning, paused, reviewing) => scanning && paused && !reviewing);
 		}
 
 		public ReactiveCommand<Unit, Unit> StopScanCommand => ReactiveCommand.Create(() => {
 			IsPaused = false;
 			IsBusy = true;
-			IsBusyOverlayText = "Stopping all scan threads...";
+			IsBusyOverlayText = IsDeepReviewInProgress ? "正在停止自动精修..." : "Stopping all scan threads...";
 			Scanner.Stop();
+			if (IsDeepReviewInProgress)
+				_ = CancelIncrementalDeepReviewAsync();
 		}, CanStopScan);
 
 		IObservable<bool> CanStopScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
-			get => this.WhenAnyValue(x => x.IsScanning);
+			get => this.WhenAnyValue(x => x.IsScanning, x => x.IsDeepReviewInProgress,
+				(scanning, reviewing) => scanning || reviewing);
 		}
 
 		public ReactiveCommand<Unit, Unit> MarkGroupAsNotAMatchCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await MaterializeIndexedResultsAsync()) return;
 			try {
-				if (GetSelectedDuplicateItem() is not DuplicateItemVM data) return;
-
-				var gid = data.ItemInfo.GroupId;
-
-				HashSet<string> blacklist = new HashSet<string>(PathComparer.ForCurrentPlatform);
-				foreach (DuplicateItemVM duplicateItem in Duplicates.Where(d => d.ItemInfo.GroupId == gid))
-					blacklist.Add(duplicateItem.ItemInfo.Path);
-				GroupBlacklist.Add(blacklist);
+				var selected = GetSelectedDuplicates();
+				if (selected.Count != 2 || selected[0].ItemInfo.GroupId != selected[1].ItemInfo.GroupId) {
+					await MessageBoxService.Show(App.Lang["Message.SelectExactlyTwoNotMatch"]);
+					return;
+				}
+				var pair = new PathPair(selected[0].ItemInfo.Path, selected[1].ItemInfo.Path);
+				if (!PairBlacklist.Add(pair)) return;
 				try {
-					await BlacklistStore.SaveAsync(BlacklistedGroupsFile, GroupBlacklist);
+					await PairBlacklistStore.SaveAsync(BlacklistedPairsFile, PairBlacklist);
 				}
 				catch (Exception e) {
-					GroupBlacklist.Remove(blacklist);
+					PairBlacklist.Remove(pair);
 					await MessageBoxService.Show(e.Message);
 					return;
 				}
-
-				// Remove all items in this group from the list
-				foreach (var path in blacklist.ToList())
-					for (int i = Duplicates.Count - 1; i >= 0; i--)
-						if (Duplicates[i].ItemInfo.GroupId == gid && Duplicates[i].ItemInfo.Path == path)
-							Duplicates.RemoveAt(i);
-
-				// Drop singleton groups
+				ReclusterVisibleGroup(selected[0].ItemInfo.GroupId);
 				DropSingletonGroups();
 				RefreshGroupStats();
 				view?.Refresh();
@@ -1590,7 +2073,7 @@ Non-Windows setup:
 					await ExportScanResults(BackupScanResultsFile);
 			}
 			catch (Exception ex) {
-				Logger.Instance.Info($"MarkGroupAsNotAMatch failed: {ex}");
+				Logger.Instance.Info($"MarkPairAsNotAMatch failed: {ex}");
 			}
 		});
 
@@ -1598,10 +2081,62 @@ Non-Windows setup:
 			GroupBlacklistFilter.ComputeBlacklistedGroupIds(items, GroupBlacklist);
 
 		public ReactiveCommand<Unit, Unit> OpenBlacklistManagerCommand => ReactiveCommand.Create(() => {
-			var vm = new BlacklistManagerVM(GroupBlacklist,
-				() => BlacklistStore.SaveAsync(BlacklistedGroupsFile, GroupBlacklist));
+			var vm = new BlacklistManagerVM(PairBlacklist,
+				() => PairBlacklistStore.SaveAsync(BlacklistedPairsFile, PairBlacklist));
 			new BlacklistManagerView(vm).Show();
 		});
+
+		internal static List<DuplicateItemVM> ReclusterImportedItems(List<DuplicateItemVM> items, HashSet<PathPair> pairBlacklist, bool force = false) {
+			if (!force && pairBlacklist.Count == 0 &&
+				!items.Any(item => RetentionVariantPairFilter.IsMarkedVariantPath(item.ItemInfo.Path))) return items;
+			var retained = new List<DuplicateItemVM>(items.Count);
+			foreach (var group in items.GroupBy(item => item.ItemInfo.GroupId)) {
+				var members = group.ToList();
+				var paths = members.Select(item => item.ItemInfo.Path).ToList();
+				var components = PairBlacklistFilter.ComputeCompatibleGroups(paths, pairBlacklist);
+				bool unchanged = components.Count == 1 && components[0].Count == members.Count;
+				foreach (var component in components.Where(component => component.Count >= 2)) {
+					Guid groupId = unchanged ? group.Key : Guid.NewGuid();
+					foreach (int index in component) {
+						if (unchanged) {
+							retained.Add(members[index]);
+							continue;
+						}
+						retained.Add(new DuplicateItemVM(members[index].ItemInfo.CloneForGroup(groupId)) {
+							IndexedResultId = members[index].IndexedResultId,
+							IncrementalThumbnailSuffix = members[index].IncrementalThumbnailSuffix,
+							ThumbnailKey = members[index].ThumbnailKey,
+							Checked = members[index].Checked
+						});
+					}
+				}
+			}
+			return retained;
+		}
+
+		void ReclusterVisibleGroup(Guid groupId) {
+			var members = Duplicates.Where(item => item.ItemInfo.GroupId == groupId).ToList();
+			if (members.Count < 2) return;
+			var paths = members.Select(item => item.ItemInfo.Path).ToList();
+			var components = PairBlacklistFilter.ComputeCompatibleGroups(paths, PairBlacklist);
+			if (components.Count == 1) return;
+			foreach (var member in members)
+				Duplicates.Remove(member);
+			var reclustered = new List<DuplicateItemVM>();
+			foreach (var component in components.Where(component => component.Count >= 2)) {
+				Guid newGroupId = Guid.NewGuid();
+				foreach (int index in component) {
+					var item = new DuplicateItemVM(members[index].ItemInfo.CloneForGroup(newGroupId)) {
+						IncrementalThumbnailSuffix = members[index].IncrementalThumbnailSuffix,
+						ThumbnailKey = members[index].ThumbnailKey,
+						Checked = members[index].Checked
+					};
+					reclustered.Add(item);
+					Duplicates.Add(item);
+				}
+			}
+			ApplyDeepReviewSummaries(reclustered, deepReviewIndex);
+		}
 
 		public ReactiveCommand<Unit, Unit> ShowGroupInThumbnailComparerCommand => ReactiveCommand.Create(() => {
 			if (GetSelectedDuplicateItem() is not DuplicateItemVM data) return;
@@ -1632,7 +2167,7 @@ Non-Windows setup:
 		}
 
 		public void KeepBestInGroup(Guid groupId) {
-			var groupItems = Duplicates.Where(d => d.ItemInfo.GroupId == groupId).ToList();
+			var groupItems = GetDuplicateRowsByGroup(groupId).ToList();
 			if (groupItems.Count < 2) return;
 
 			var keep = VDF.Core.Utils.QualityRanker.PickKeeper(
@@ -1647,7 +2182,18 @@ Non-Windows setup:
 					item.Checked = true;
 		}
 
+		public void ToggleGroupSelection(Guid groupId) {
+			var groupItems = GetDuplicateRowsByGroup(groupId);
+			if (groupItems.Count == 0) return;
+
+			bool shouldCheck = groupItems.Any(item => !item.Checked);
+			using var _ = BeginSelectionUndoBatch();
+			foreach (var item in groupItems)
+				item.Checked = shouldCheck;
+		}
+
 	public ReactiveCommand<Unit, Unit> LoadThumbnailsForCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+		if (!await MaterializeIndexedResultsAsync()) return;
 		var items = Duplicates.Where(d => d.Checked).Select(vm => vm.ItemInfo).ToList();
 		if (items.Count == 0) return;
 		SyncCoreSettings();
@@ -1656,23 +2202,57 @@ Non-Windows setup:
 
 	public ReactiveCommand<Unit, Unit> LoadThumbnailsForGroupCommand => ReactiveCommand.CreateFromTask(async () => {
 		if (GetSelectedDuplicateItem() is not DuplicateItemVM currentItem) return;
-		var items = Duplicates.Where(d => d.ItemInfo.GroupId == currentItem.ItemInfo.GroupId).Select(d => d.ItemInfo).ToList();
+		var items = Duplicates.Where(d => d.ItemInfo.GroupId == currentItem.ItemInfo.GroupId).ToArray();
+		var indexed = indexedResults;
+		var previews = indexed != null
+			? items.Select(row => (Missing: IsThumbnailMissing(row), Key: row.ThumbnailKey, Width: row.ItemInfo.ThumbnailWidth)).ToArray()
+			: [];
 		SyncCoreSettings();
-		await Scanner.RetrieveThumbnailsForItems(items);
+		await Scanner.RetrieveThumbnailsForItems(items.Select(d => d.ItemInfo));
+		if (indexed != null && ReferenceEquals(indexed, indexedResults))
+			for (int i = 0; i < items.Length; i++)
+				if (previews[i].Missing || previews[i].Key != items[i].ThumbnailKey ||
+					previews[i].Width != items[i].ItemInfo.ThumbnailWidth)
+					RememberIndexedThumbnail(indexed, items[i]);
 	});
 
 		List<DuplicateItemVM> CheckedItemsToDelete => ScopedDuplicates().Where(d => d.Checked && d.IsVisibleInFilter).ToList();
 
-		async void DeleteInternal(bool fromDisk,
+		static void LogDeletion(string message, Action<string>? log = null) {
+			// A full or locked log must not abort a partially completed batch,
+			// prevent saving the successful subset or swallow a database warning.
+			try { (log ?? Logger.Instance.Info)(message); }
+			catch (Exception) { }
+		}
+
+		internal static async Task SaveAfterDeletionAsync(Action save, Func<string, Task> notify, Action<string>? log = null) {
+			try { await Task.Run(save); }
+			catch (Exception ex) {
+				LogDeletion($"Database save after deletion failed: {ex}", log);
+				await notify(ex.Message);
+			}
+		}
+
+		TaskCompletionSource? pendingDeletion;
+		async Task DeleteInternal(bool fromDisk,
 									List<DuplicateItemVM>? toDelete = null,
 									bool blackList = false,
 									bool createSymbolLinksInstead = false,
 									bool permanently = false,
 									bool createHardLinksInstead = false) {
-			if (Duplicates.Count == 0) return;
+			if (Duplicates.Count == 0 || pendingDeletion != null) return;
 			toDelete ??= CheckedItemsToDelete;
+			if (!await EnsureConfiguredDatabase()) return;
+			// Compatible pair groups may overlap, so the same physical file can have
+			// more than one result row. Perform destructive/database work once per path.
+			toDelete = toDelete
+				.GroupBy(item => item.ItemInfo.Path, PathComparer.ForCurrentPlatform)
+				.Select(group => group.First())
+				.ToList();
 			if (toDelete.Count == 0) return;
 			bool createLinks = createSymbolLinksInstead || createHardLinksInstead;
+			var pathsToDelete = new HashSet<string>(
+				toDelete.Select(item => item.ItemInfo.Path), PathComparer.ForCurrentPlatform);
 
 			long totalSizeToDelete = 0;
 			foreach (var item in toDelete)
@@ -1688,25 +2268,25 @@ Non-Windows setup:
 
 			MessageBoxButtons? dlgResult = await MessageBoxService.Show(confirmMessage,
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
-			if (dlgResult != MessageBoxButtons.Yes) return;
+			if (dlgResult != MessageBoxButtons.Yes || pendingDeletion != null) return;
 
-			var keepByGroup = Duplicates
-				   .GroupBy(d => d.ItemInfo.GroupId)
-				   .ToDictionary(
-					   g => g.Key,
-					   g => g.FirstOrDefault(x => !x.Checked)
-				   );
-
+			var snapshot = Duplicates.ToArray();
 			var actuallyDeleted = new HashSet<DuplicateItemVM>(toDelete.Count, ReferenceEqualityComparer<DuplicateItemVM>.Instance);
 			long freedBytes = 0;
 			int total = toDelete.Count;
 			IsBusy = true;
 			IsBusyOverlayText = string.Format(App.Lang["Busy.Deleting"], 0, total);
 
+			var completion = pendingDeletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 			try {
+				// Automatic AI-upscale analysis may have FFmpeg reading a selected file.
+				// Cancel it first so Windows can move/delete the file immediately.
+				await CancelAutomaticAiUpscaleDetection();
 				// File I/O and database updates run off the UI thread; thousands of
 				// deletions previously froze the window for their full duration.
 				await Task.Run(() => {
+					var keepByGroup = createLinks ? snapshot.GroupBy(d => d.ItemInfo.GroupId)
+						.ToDictionary(g => g.Key, g => g.FirstOrDefault(x => !pathsToDelete.Contains(x.ItemInfo.Path))) : null;
 					var progressTimer = Stopwatch.StartNew();
 					int done = 0;
 					void ReportProgress() {
@@ -1736,35 +2316,33 @@ Non-Windows setup:
 							};
 							int result = FileUtils.SHFileOperation(ref fs);
 							if (result != 0)
-								Logger.Instance.Info($"SHFileOperation returned {result:X} for a batch of {existing.Count} file(s); checking which files were actually recycled.");
+							LogDeletion($"SHFileOperation returned {result:X} for a batch of {existing.Count} file(s); checking which files were actually recycled.");
 							foreach (var d in existing)
 								batchRecycled.Add(d);
 						}
 					}
 
+					var listings = new Dictionary<string, HashSet<string>>(PathComparer.ForCurrentPlatform);
 					foreach (var dub in toDelete) {
 						try {
 							// Path-only entry for the database lookup; FileEntry(string)
 							// stats the file and throws once it's gone.
 							var fe = new FileEntry { Path = dub.ItemInfo.Path };
-							bool exists = File.Exists(dub.ItemInfo.Path);
+							bool exists = fromDisk || createLinks
+								? FileAvailability.Probe(dub.ItemInfo.Path, listings) ?? throw new IOException($"Cannot confirm file availability: {dub.ItemInfo.Path}")
+								: false;
 
 							if (createLinks) {
 								if (!exists) {
-									Logger.Instance.Info($"'{dub.ItemInfo.Path}' no longer exists on disk; removing entry only.");
+								LogDeletion($"'{dub.ItemInfo.Path}' no longer exists on disk; removing entry only.");
 								}
 								else {
-									var keeper = keepByGroup.TryGetValue(dub.ItemInfo.GroupId, out var k) ? k : null;
+									var keeper = keepByGroup!.TryGetValue(dub.ItemInfo.GroupId, out var k) ? k : null;
 									if (keeper == null)
 										throw new Exception($"Cannot create a link for '{dub.ItemInfo.Path}' because all items in this group are selected");
 									if (!File.Exists(keeper.ItemInfo.Path))
 										throw new Exception($"Cannot create a link for '{dub.ItemInfo.Path}' because the file to keep ('{keeper.ItemInfo.Path}') does not exist");
-									// The link target path must be free before the link can be created.
-									File.Delete(dub.ItemInfo.Path);
-									if (createHardLinksInstead)
-										HardLinkUtils.CreateHardLink(dub.ItemInfo.Path, keeper.ItemInfo.Path);
-									else
-										File.CreateSymbolicLink(dub.ItemInfo.Path, keeper.ItemInfo.Path);
+									HardLinkUtils.ReplaceWithLink(dub.ItemInfo.Path, keeper.ItemInfo.Path, createHardLinksInstead);
 									freedBytes += CheckedSizeOf(dub);
 								}
 							}
@@ -1776,7 +2354,7 @@ Non-Windows setup:
 									else {
 										// File was already gone — treat as successfully deleted
 										// so the entry is still removed from the list and database.
-										Logger.Instance.Info($"'{dub.ItemInfo.Path}' no longer exists on disk; removing entry only.");
+									LogDeletion($"'{dub.ItemInfo.Path}' no longer exists on disk; removing entry only.");
 									}
 								}
 								else if (batchedRecycle) {
@@ -1784,9 +2362,8 @@ Non-Windows setup:
 									throw new Exception("the shell did not move the file to the recycle bin");
 								}
 								else if (!permanently) {
-									// Linux/macOS: attempt to move to system trash, fall back to permanent delete
 									if (!FileUtils.MoveToTrash(dub.ItemInfo.Path))
-										File.Delete(dub.ItemInfo.Path);
+										throw new IOException("Could not move the file to trash. The original was retained; use permanent deletion explicitly if intended.");
 									freedBytes += CheckedSizeOf(dub);
 								}
 								else {
@@ -1803,7 +2380,7 @@ Non-Windows setup:
 							actuallyDeleted.Add(dub);
 						}
 						catch (Exception ex) {
-							Logger.Instance.Info($"Failed to delete '{dub.ItemInfo.Path}': {ex.Message}\n{ex.StackTrace}");
+						LogDeletion($"Failed to delete '{dub.ItemInfo.Path}': {ex.Message}\n{ex.StackTrace}");
 						}
 						finally {
 							done++;
@@ -1811,43 +2388,57 @@ Non-Windows setup:
 						}
 					}
 				});
+				if (freedBytes > 0) TotalSizeRemovedInternal += freedBytes;
+				int failedCount = toDelete.Count - actuallyDeleted.Count;
+				if (failedCount > 0)
+					await MessageBoxService.Show(string.Format(App.Lang["Message.DeleteCompletedWithFailures"],
+						actuallyDeleted.Count, toDelete.Count, failedCount));
+				if (actuallyDeleted.Count == 0) return;
+
+				// Persist the processed subset even if a later view refresh fails.
+				await SaveAfterDeletionAsync(ScanEngine.SaveDatabase, message => MessageBoxService.Show(message));
+				var deletedPaths = actuallyDeleted.Select(item => item.ItemInfo.Path).ToHashSet(PathComparer.ForCurrentPlatform);
+				pathsToDelete.ExceptWith(deletedPaths);
+				var excludeHardLinks = SettingsFile.Instance.ExcludeHardLinks;
+				// Rebuild once, preserving overlapping rows for every failed path.
+				// A concurrent list/filter change invalidates only this projection.
+				while (true) {
+					snapshot = Duplicates.ToArray();
+					int version = duplicatesCollectionVersion, checkedVersion = checkedStateVersion;
+					var config = CaptureViewConfiguration() with { GroupsWithCheckedItems = false };
+					var prepared = await Task.Run(() => {
+						var rows = RemainingAfterDeletion(snapshot, deletedPaths, pathsToDelete, excludeHardLinks);
+						var retained = new HashSet<DuplicateItemVM>(rows, ReferenceEqualityComparer.Instance);
+						return BuildPreparedDuplicatesView(rows, config, version, checkedVersion, retained);
+					});
+					if (version != duplicatesCollectionVersion || checkedVersion != checkedStateVersion ||
+						config != (CaptureViewConfiguration() with { GroupsWithCheckedItems = false })) continue;
+					if (_FilterGroupsWithCheckedItems) {
+						_FilterGroupsWithCheckedItems = false;
+						this.RaisePropertyChanged(nameof(FilterGroupsWithCheckedItems));
+					}
+					var undo = selectionUndoStack.ToArray();
+					var freed = TotalSizeRemovedInternal;
+					if (!TryApplyPreparedDuplicatesView(prepared, GetDataGrid, replaceDuplicates: true)) continue;
+					TotalSizeRemovedInternal = freed;
+					foreach (var step in undo) {
+						step.RemoveAll(change => change.Item == null || !prepared.Members.Contains(change.Item));
+						if (step.Count != 0) selectionUndoStack.Add(step);
+					}
+					break;
+				}
+				if (SettingsFile.Instance.BackupAfterListChanged)
+					await ExportScanResults(BackupScanResultsFile);
+			}
+			catch (Exception ex) {
+				LogDeletion($"Delete operation failed: {ex}");
+				await MessageBoxService.Show(ex.Message);
 			}
 			finally {
+				pendingDeletion = null;
+				completion.TrySetResult();
 				IsBusy = false;
 			}
-
-			if (freedBytes > 0)
-				TotalSizeRemovedInternal += freedBytes;
-
-			int failedCount = toDelete.Count - actuallyDeleted.Count;
-			if (failedCount > 0)
-				await MessageBoxService.Show(string.Format(App.Lang["Message.DeleteCompletedWithFailures"],
-					actuallyDeleted.Count, toDelete.Count, failedCount));
-
-			if (actuallyDeleted.Count == 0)
-				return;
-
-			// Remove deleted items from flat list
-			foreach (var item in actuallyDeleted) {
-				for (int i = Duplicates.Count - 1; i >= 0; i--)
-					if (ReferenceEquals(Duplicates[i], item)) { Duplicates.RemoveAt(i); break; }
-			}
-
-			// When ExcludeHardLinks is enabled, remove items within each group
-			// that are hardlinks of another remaining item in the same group.
-			if (SettingsFile.Instance.ExcludeHardLinks)
-				DropHardLinkDuplicates();
-
-			// Drop groups that have only one item left (no longer duplicates)
-			DropSingletonGroups();
-
-			RefreshGroupStats();
-			view?.Refresh();
-
-			ScanEngine.SaveDatabase();
-
-			if (SettingsFile.Instance.BackupAfterListChanged)
-				await ExportScanResults(BackupScanResultsFile);
 		}
 
 		private void DropSingletonGroups() {
@@ -1864,39 +2455,32 @@ Non-Windows setup:
 					Duplicates.RemoveAt(i);
 		}
 
-		/// <summary>
-		/// After deletion, re-check remaining groups for items that are hardlinks
-		/// of each other. Within each group, keep only one representative per set
-		/// of hardlinked files.
-		/// </summary>
-		private void DropHardLinkDuplicates() {
-			var toRemove = new List<DuplicateItemVM>();
-			foreach (var group in Duplicates.GroupBy(d => d.ItemInfo.GroupId)) {
-				var items = group.ToList();
-				if (items.Count <= 1) continue;
-				var kept = new List<DuplicateItemVM>();
-				foreach (var item in items) {
-					bool isHardLinkOfKept = false;
-					foreach (var k in kept) {
-						if (item.ItemInfo.SizeLong == k.ItemInfo.SizeLong &&
-							HardLinkUtils.AreSameFile(item.ItemInfo.Path, k.ItemInfo.Path)) {
-							isHardLinkOfKept = true;
-							break;
-						}
-					}
-					if (isHardLinkOfKept)
-						toRemove.Add(item);
-					else
-						kept.Add(item);
+		internal static List<DuplicateItemVM> RemainingAfterDeletion(IEnumerable<DuplicateItemVM> snapshot,
+			IReadOnlySet<string> deleted, IReadOnlySet<string> failed, bool excludeHardLinks) {
+			var rows = new List<DuplicateItemVM>();
+			var counts = new Dictionary<Guid, int>();
+			var bySize = new Dictionary<(Guid, long), List<string>>();
+			foreach (var row in snapshot) {
+				var info = row.ItemInfo;
+				if (deleted.Contains(info.Path)) continue;
+				if (excludeHardLinks) {
+					var key = (info.GroupId, info.SizeLong);
+					if (!bySize.TryGetValue(key, out var kept)) bySize[key] = kept = new();
+					if (!failed.Contains(info.Path) && kept.Any(other => HardLinkUtils.AreSameFile(info.Path, other))) continue;
+					kept.Add(info.Path);
 				}
+				rows.Add(row);
+				counts[info.GroupId] = counts.GetValueOrDefault(info.GroupId) + 1;
 			}
-
-			foreach (var item in toRemove)
-				for (int i = Duplicates.Count - 1; i >= 0; i--)
-					if (ReferenceEquals(Duplicates[i], item)) { Duplicates.RemoveAt(i); break; }
+			rows.RemoveAll(row => counts[row.ItemInfo.GroupId] < 2 && !failed.Contains(row.ItemInfo.Path));
+			return rows;
 		}
 
 		public ReactiveCommand<Unit, Unit> ExpandAllGroupsCommand => ReactiveCommand.Create(() => {
+			if (indexedResults is { } session) {
+				session.CollapseGroups = false;
+				session.GroupExpansion.Clear();
+			}
 			if (view == null) return;
 			foreach (var group in view.Groups ?? Enumerable.Empty<object>())
 				if (group is DataGridCollectionViewGroup g)
@@ -1904,19 +2488,23 @@ Non-Windows setup:
 		});
 
 		public ReactiveCommand<Unit, Unit> CollapseAllGroupsCommand => ReactiveCommand.Create(() => {
+			if (indexedResults is { } session) {
+				session.CollapseGroups = true;
+				session.GroupExpansion.Clear();
+			}
 			if (view == null) return;
 			foreach (var group in view.Groups ?? Enumerable.Empty<object>())
 				if (group is DataGridCollectionViewGroup g)
 					GetDataGrid.CollapseRowGroup(g, true);
 		});
 
-		public ReactiveCommand<Unit, Unit> NavigateNextGroupCommand => ReactiveCommand.Create(() => {
-			NavigateGroup(forward: true);
+		public ReactiveCommand<Unit, Unit> NavigateNextGroupCommand => ReactiveCommand.CreateFromTask(async () => {
+			await NavigateGroupAsync(forward: true);
 		});
 
 		// Keyboard triage (Alt+K): keep the highlighted item — check everything
 		// else in its group — then advance to the next group.
-		public ReactiveCommand<Unit, Unit> KeepHighlightedAndAdvanceCommand => ReactiveCommand.Create(() => {
+		public ReactiveCommand<Unit, Unit> KeepHighlightedAndAdvanceCommand => ReactiveCommand.CreateFromTask(async () => {
 			if (GetSelectedDuplicateItem() is DuplicateItemVM keeper) {
 				using var _ = BeginSelectionUndoBatch();
 				keeper.Checked = false;
@@ -1924,14 +2512,14 @@ Non-Windows setup:
 					if (item.ItemInfo.GroupId == keeper.ItemInfo.GroupId && !ReferenceEquals(item, keeper))
 						item.Checked = true;
 			}
-			NavigateGroup(forward: true);
+			await NavigateGroupAsync(forward: true);
 		});
 
-		public ReactiveCommand<Unit, Unit> NavigatePreviousGroupCommand => ReactiveCommand.Create(() => {
-			NavigateGroup(forward: false);
+		public ReactiveCommand<Unit, Unit> NavigatePreviousGroupCommand => ReactiveCommand.CreateFromTask(async () => {
+			await NavigateGroupAsync(forward: false);
 		});
 
-		Guid? NavigateGroup(bool forward, Guid? fromGroupId = null) {
+		async Task<Guid?> NavigateGroupAsync(bool forward, Guid? fromGroupId = null) {
 			if (view?.Groups == null) return null;
 			var groups = view.Groups.OfType<DataGridCollectionViewGroup>().ToList();
 			if (groups.Count == 0) return null;
@@ -1951,9 +2539,22 @@ Non-Windows setup:
 				}
 			}
 
-			int targetIndex = forward
-				? (currentGroupIndex + 1 < groups.Count ? currentGroupIndex + 1 : 0)
-				: (currentGroupIndex - 1 >= 0 ? currentGroupIndex - 1 : groups.Count - 1);
+			int targetIndex = currentGroupIndex + (forward ? 1 : -1);
+			if (targetIndex < 0 || targetIndex >= groups.Count || currentGroupIndex < 0 && forward) {
+				if (indexedResults is { } session && session.Window.Count != 0 && !session.LoadingQuery) {
+					long targetPage = currentGroupIndex < 0
+						? (forward ? 0 : session.PageCount - 1)
+						: (forward ? session.Window.Keys.Last() + 1 : session.Window.Keys.First() - 1);
+					if (targetPage < 0) targetPage = session.PageCount - 1;
+					if (targetPage >= session.PageCount) targetPage = 0;
+					if (!session.Window.ContainsKey(targetPage)) {
+						if (!await ShowIndexedNavigationPageAsync(session, targetPage) || view?.Groups == null) return null;
+						groups = view.Groups.OfType<DataGridCollectionViewGroup>().ToList();
+						if (groups.Count == 0) return null;
+					}
+				}
+				targetIndex = forward ? 0 : groups.Count - 1;
+			}
 
 			var targetGroup = groups[targetIndex];
 			dataGrid.ExpandRowGroup(targetGroup, true);
@@ -1968,8 +2569,8 @@ Non-Windows setup:
 
 		// Used by ThumbnailComparer to walk to the sibling group without closing the dialog.
 		// Also moves the main grid's selection so state stays consistent when the dialog closes.
-		internal (Guid GroupId, List<LargeThumbnailDuplicateItem> Items)? NavigateGroupForComparer(Guid currentGroupId, bool forward) {
-			var newGroupId = NavigateGroup(forward, currentGroupId);
+		internal async Task<(Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?> NavigateGroupForComparer(Guid currentGroupId, bool forward) {
+			var newGroupId = await NavigateGroupAsync(forward, currentGroupId);
 			if (newGroupId is null) return null;
 			var items = Duplicates
 				.Where(d => d.ItemInfo.GroupId == newGroupId.Value)

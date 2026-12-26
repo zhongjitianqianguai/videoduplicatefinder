@@ -38,6 +38,7 @@ namespace VDF.GUI.Views {
 	public class MainWindow : Window {
 		bool keepBackupFile;
 		bool hasExited;
+		bool confirmingClose;
 
 		public readonly Core.FFTools.FFHardwareAccelerationMode InitialHwMode;
 		public MainWindow() {
@@ -46,6 +47,19 @@ namespace VDF.GUI.Views {
 			App.Lang.CurrentLanguage = SettingsFile.Instance.LanguageCode;
 
 			InitializeComponent();
+			AddHandler(KeyDownEvent, HandleResultWorkKey, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+			var resultsGrid = this.FindControl<DataGrid>("dataGridGrouping")!;
+			resultsGrid.Sorting += (_, _) =>
+				ApplicationHelpers.MainWindowDataContext.EnsureGeneralGrouping();
+			var thumbnailColumn = resultsGrid.Columns.Single(column => Equals(column.Tag, "Thumbnail"));
+			var pathColumn = resultsGrid.Columns.Single(column => Equals(column.Tag, "Path"));
+			// XAML supplies a finite starting cap because DataGrid uses the old cap as a length when resizing.
+			resultsGrid.SizeChanged += (_, args) => {
+				double width = args.NewSize.Width;
+				if (width <= 0 || width == args.PreviousSize.Width) return;
+				thumbnailColumn.MaxWidth = Math.Clamp(width * 0.25, 120, 600);
+				pathColumn.MinWidth = Math.Clamp(width * 0.18, 120, 360);
+			};
 			Closing += MainWindow_Closing;
 			Opened += MainWindow_Opened;
 			//Don't use this Window.OnClosing event,
@@ -58,7 +72,6 @@ namespace VDF.GUI.Views {
 			this.FindControl<ListBox>("ListboxBlacklist")!.AddHandler(DragDrop.DropEvent, DropBlacklist);
 			this.FindControl<ListBox>("ListboxBlacklist")!.AddHandler(DragDrop.DragOverEvent, DragOver);
 
-			ApplicationHelpers.CurrentApplicationLifetime.Startup += MainWindow_Startup;
 			ApplicationHelpers.CurrentApplicationLifetime.Exit += MainWindow_Exit;
 			ApplicationHelpers.CurrentApplicationLifetime.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
@@ -95,7 +108,8 @@ namespace VDF.GUI.Views {
 					RequestedThemeVariant = SettingsFile.Instance.DarkMode ? ThemeVariant.Dark : ThemeVariant.Light;
 			};
 
-			ShowAlgoView();
+			if (Program.StartupResultsPackage == null)
+				ShowAlgoView();
 		}
 
 		async void ShowAlgoView() {
@@ -115,6 +129,7 @@ namespace VDF.GUI.Views {
 		}
 
 		private void MainWindow_Opened(object? sender, EventArgs e) {
+			LoadStartupState();
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) {
 				/*
 				 * Due to Avalonia bug, window is bigger than screen size.
@@ -227,21 +242,34 @@ namespace VDF.GUI.Views {
 			KeyboardShortcutManager.Instance.ApplyBindings(dataGrid, commandMap);
 		}
 
+		void CancelResultWork_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs args) {
+			(DataContext as MainWindowVM)?.CancelResultWork();
+		}
+
+		void HandleResultWorkKey(object? sender, KeyEventArgs args) {
+			if (args.Key == Key.Escape && DataContext is MainWindowVM { ResultWorkActive: true } vm) {
+				args.Handled = true;
+				vm.CancelResultWork();
+			}
+		}
+
 		void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e) {
-			SaveWindowPlacement();
 			e.Cancel = true;
+			if (confirmingClose) return;
+			confirmingClose = true;
+			SaveWindowPlacement();
 			ConfirmClose();
 		}
 
 		async void ConfirmClose() {
 			try {
-				if (!keepBackupFile)
-					File.Delete(ApplicationHelpers.MainWindowDataContext.BackupScanResultsFile);
+				if (keepBackupFile = await ApplicationHelpers.MainWindowDataContext.SaveScanResults()) {
+					Closing -= MainWindow_Closing;
+					ApplicationHelpers.CurrentApplicationLifetime.Shutdown();
+				}
 			}
-			catch { }
-			if (keepBackupFile = await ApplicationHelpers.MainWindowDataContext.SaveScanResults()) {
-				Closing -= MainWindow_Closing;
-				ApplicationHelpers.CurrentApplicationLifetime.Shutdown();
+			finally {
+				confirmingClose = false;
 			}
 		}
 
@@ -290,10 +318,15 @@ namespace VDF.GUI.Views {
 				ApplicationHelpers.MainWindowDataContext.Thumbnails_ValueChanged(sender, e);
 		}
 
-		void MainWindow_Startup(object? sender, ControlledApplicationLifetimeStartupEventArgs e) {
+		void LoadStartupState() {
 			var vm = ApplicationHelpers.MainWindowDataContext;
-			vm.LoadDatabase();
-			vm.RestoreBackupScanResults();
+			if (Program.StartupResultsPackage != null) {
+				vm.LoadDatabase();
+				VDF.Core.Utils.Logger.Instance.Info("Loading command-line scan-results package into the GUI.");
+				vm.ImportScanResultsIncludingThumbnails(Program.StartupResultsPackage);
+			}
+			else
+				vm.RestoreBackupScanResults();
 		}
 
 		void OnLoadingRowGroup(object? sender, DataGridRowGroupHeaderEventArgs e) {
@@ -316,6 +349,7 @@ namespace VDF.GUI.Views {
 
 			var compareBtn = new Button { Content = "Compare", Classes = { "group-action" } };
 			var keepBestBtn = new Button { Content = "Keep Best", Classes = { "group-action" } };
+			var toggleSelectionBtn = new Button { Content = App.Lang["GroupAction.ToggleSelection"], Classes = { "group-action" } };
 
 			compareBtn.Click += (_, _) => {
 				var id = GetGroupId();
@@ -325,13 +359,16 @@ namespace VDF.GUI.Views {
 				var id = GetGroupId();
 				if (id != Guid.Empty) vm.KeepBestInGroup(id);
 			};
-
+			toggleSelectionBtn.Click += (_, _) => {
+				var id = GetGroupId();
+				if (id != Guid.Empty) vm.ToggleGroupSelection(id);
+			};
 			var panel = new StackPanel {
 				Orientation = Orientation.Horizontal,
 				Spacing = 4,
 				Margin = new Thickness(8, 0, 4, 0),
 				VerticalAlignment = VerticalAlignment.Center,
-				Children = { compareBtn, keepBestBtn }
+				Children = { compareBtn, keepBestBtn, toggleSelectionBtn }
 			};
 
 			// Shown in place of the raw GroupId GUID ("4 files · 3.2 GB").
@@ -347,8 +384,16 @@ namespace VDF.GUI.Views {
 				}
 				summaryText.Text = string.Format(App.Lang["GroupHeader.Summary"], count, totalSize.BytesToString());
 			}
+			void QueueAutomaticUpscaleDetection() {
+				var groupId = GetGroupId();
+				if (groupId != Guid.Empty)
+					vm.QueueAutomaticAiUpscaleDetection(groupId);
+			}
 			// Recycled headers keep our injected controls but get a new group.
-			header.DataContextChanged += (_, _) => UpdateHeaderSummary();
+			header.DataContextChanged += (_, _) => {
+				UpdateHeaderSummary();
+				QueueAutomaticUpscaleDetection();
+			};
 
 			// Inject buttons into the header's visual tree once it's loaded
 			header.Loaded += (_, _) => {
@@ -372,7 +417,18 @@ namespace VDF.GUI.Views {
 					}
 				}
 				UpdateHeaderSummary();
+				QueueAutomaticUpscaleDetection();
 			};
+		}
+
+		void OnLoadingRow(object? sender, DataGridRowEventArgs e) {
+			if (SettingsFile.Instance.ShowThumbnailColumn && e.Row.DataContext is DuplicateItemVM item)
+				item.BeginVisibleThumbnailLoad();
+		}
+
+		void OnUnloadingRow(object? sender, DataGridRowEventArgs e) {
+			if (e.Row.DataContext is DuplicateItemVM item)
+				item.CancelVisibleThumbnailLoad();
 		}
 
 		void OnMetricPointerEntered(object? sender, PointerEventArgs e) {

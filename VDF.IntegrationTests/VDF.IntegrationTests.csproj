@@ -22,6 +22,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\VDF.Core\VDF.Core.csproj" />
+    <ProjectReference Include="..\VDF.GUI\VDF.GUI.csproj" />
+    <ProjectReference Include="..\VDF.Web\VDF.Web.csproj" />
     <ProjectReference Include="..\VDF.TestSupport\VDF.TestSupport.csproj" />
   </ItemGroup>
 
@@ -29,6 +31,7 @@
     <!-- FFmpeg can decode HEIC but cannot mux it, so this fixture is checked in
          rather than generated at runtime like the video fixtures. -->
     <None Include="TestData\sample.heic" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="TestData\ProbeContainers\*.fixture" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

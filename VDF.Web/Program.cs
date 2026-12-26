@@ -106,7 +106,7 @@ app.MapGet("/thumbnail/hq", async (HttpContext ctx, ScanService scan) => {
 	if (string.IsNullOrEmpty(path)) { ctx.Response.StatusCode = 400; return; }
 
 	path = Path.GetFullPath(path);
-	var item = scan.Duplicates.FirstOrDefault(d => d.Path == path);
+	var item = scan.FindResult(path);
 	if (item == null) { ctx.Response.StatusCode = 404; return; }
 
 	// Honor the w/q the page requested (falling back to the current settings) so
@@ -122,18 +122,15 @@ app.MapGet("/thumbnail/hq", async (HttpContext ctx, ScanService scan) => {
 
 	string cacheKey = $"{path}|{position.TotalSeconds:F2}|{width}|{quality}";
 
-	if (!scan.HqThumbCache.TryGetValue(cacheKey, out var jpeg)) {
-		// FFmpeg encodes at the requested quality directly — no re-encode pass needed.
-		jpeg = await Task.Run(() => ScanEngine.ExtractThumbnailJpeg(path, position, width, quality));
-		if (jpeg == null || jpeg.Length == 0) { ctx.Response.StatusCode = 204; return; }
-		if (scan.HqThumbCache.Count >= 4096)
-			scan.HqThumbCache.Clear();
-		scan.HqThumbCache.TryAdd(cacheKey, jpeg);
-	}
+	var jpeg = await scan.HqThumbnails.GetAsync(cacheKey,
+		token => ReferenceEquals(scan.FindResult(path), item) ? ScanEngine.ExtractThumbnailJpeg(path, position, width, quality, token) : null,
+		ctx.RequestAborted);
+	if (!ReferenceEquals(scan.FindResult(path), item)) { ctx.Response.StatusCode = 404; return; }
+	if (jpeg is not { Length: > 0 }) { ctx.Response.StatusCode = 204; return; }
 
 	ctx.Response.ContentType = "image/jpeg";
 	ctx.Response.Headers.CacheControl = "public, max-age=3600";
-	await ctx.Response.Body.WriteAsync(jpeg);
+	await ctx.Response.Body.WriteAsync(jpeg, ctx.RequestAborted);
 });
 
 // Full-resolution thumbnail endpoint — extracts at original resolution for the comparison modal.
@@ -142,7 +139,7 @@ app.MapGet("/thumbnail/full", async (HttpContext ctx, ScanService scan) => {
 	if (string.IsNullOrEmpty(path)) { ctx.Response.StatusCode = 400; return; }
 
 	path = Path.GetFullPath(path);
-	var item = scan.Duplicates.FirstOrDefault(d => d.Path == path);
+	var item = scan.FindResult(path);
 	if (item == null) { ctx.Response.StatusCode = 404; return; }
 
 	var position = item.ThumbnailTimestamps.Count > 0
@@ -151,18 +148,15 @@ app.MapGet("/thumbnail/full", async (HttpContext ctx, ScanService scan) => {
 
 	string cacheKey = $"{path}|{position.TotalSeconds:F2}|full";
 
-	if (!scan.FullThumbCache.TryGetValue(cacheKey, out var jpeg)) {
-		jpeg = await Task.Run(() => ScanEngine.ExtractThumbnailJpeg(path, position, 0));
-		if (jpeg == null || jpeg.Length == 0) { ctx.Response.StatusCode = 204; return; }
-		// Full-resolution frames are megabytes each — keep this cache small.
-		if (scan.FullThumbCache.Count >= 64)
-			scan.FullThumbCache.Clear();
-		scan.FullThumbCache.TryAdd(cacheKey, jpeg);
-	}
+	var jpeg = await scan.FullThumbnails.GetAsync(cacheKey,
+		token => ReferenceEquals(scan.FindResult(path), item) ? ScanEngine.ExtractThumbnailJpeg(path, position, 0, 0, token) : null,
+		ctx.RequestAborted);
+	if (!ReferenceEquals(scan.FindResult(path), item)) { ctx.Response.StatusCode = 404; return; }
+	if (jpeg is not { Length: > 0 }) { ctx.Response.StatusCode = 204; return; }
 
 	ctx.Response.ContentType = "image/jpeg";
 	ctx.Response.Headers.CacheControl = "public, max-age=3600";
-	await ctx.Response.Body.WriteAsync(jpeg);
+	await ctx.Response.Body.WriteAsync(jpeg, ctx.RequestAborted);
 });
 
 // CSV export of the current results — same column layout as the GUI export,

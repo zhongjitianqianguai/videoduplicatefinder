@@ -34,7 +34,7 @@ public class DeletionStrategyTests {
 			BitRateKbs = bitRateKbs,
 			IsBestBitRateKbs = isBestBitRate,
 			IsBestFrameSize = isBestFrameSize,
-			Path = $"/test/{size}.mp4",
+			Path = $"/test/{Guid.NewGuid():N}.mp4",
 			Folder = "/test",
 			IsImage = false,
 			Flags = 0,
@@ -157,5 +157,58 @@ public class DeletionStrategyTests {
 		Assert.Equal(2, toDelete.Count);
 		Assert.Contains(toDelete, d => d.SizeLong == 1000);
 		Assert.Contains(toDelete, d => d.SizeLong == 2000);
+	}
+
+	[Fact]
+	public void OverlappingGroups_KeepEveryChosenPhysicalKeeper() {
+		var a = MakeItem(Group1, 300);
+		var c1 = MakeItem(Group1, 200);
+		var b = MakeItem(Group2, 100);
+		var c2 = MakeItem(Group2, 200);
+		c2.Path = c1.Path;
+
+		var selected = DeletionStrategy.SelectForDeletion([a, c1, b, c2], Strategy.SmallestFile);
+
+		Assert.Same(b, Assert.Single(selected));
+	}
+
+	[Fact]
+	public void HundredPercentOnly_PreservesFilesInSkippedOverlappingGroups() {
+		var a = MakeItem(Group1, 300);
+		var c1 = MakeItem(Group1, 200);
+		var b = MakeItem(Group2, 100, similarity: 80);
+		var c2 = MakeItem(Group2, 200);
+		c2.Path = c1.Path;
+		Assert.Empty(DeletionStrategy.SelectForDeletion([a, c1, b, c2], Strategy.HundredPercentOnly));
+	}
+
+	[Fact]
+	public async Task MarkCommand_OverlappingGroups_DeletesOnlyTheUnprotectedPath() {
+		string root = Path.Combine(Path.GetTempPath(), $"vdf-mark-flow-{Guid.NewGuid():N}");
+		Directory.CreateDirectory(root);
+		try {
+			string a = Path.Combine(root, "a.mp4"), b = Path.Combine(root, "b.mp4"), c = Path.Combine(root, "c.mp4");
+			File.WriteAllBytes(a, new byte[300]);
+			File.WriteAllBytes(b, new byte[100]);
+			File.WriteAllBytes(c, new byte[200]);
+			var groups = new List<VDF.CLI.Output.DuplicateGroup> {
+				new() { GroupId = Group1, Items = [
+					new() { Path = a, GroupId = Group1, SizeLong = 300 },
+					new() { Path = c, GroupId = Group1, SizeLong = 200 }] },
+				new() { GroupId = Group2, Items = [
+					new() { Path = b, GroupId = Group2, SizeLong = 100 },
+					new() { Path = c, GroupId = Group2, SizeLong = 200 }] }
+			};
+			string input = Path.Combine(root, "results.json");
+			File.WriteAllText(input, JsonSerializer.Serialize(groups, VDF.CLI.Output.CliJsonContext.Default.ListDuplicateGroup));
+			var parse = VDF.CLI.Commands.MarkCommand.Build().Parse([
+				"--input", input, "--strategy", "smallest-file", "--delete-permanent", "--dry-run", "false"]);
+			Assert.Empty(parse.Errors);
+			Assert.Equal(0, await parse.InvokeAsync());
+			Assert.True(File.Exists(a));
+			Assert.True(File.Exists(c));
+			Assert.False(File.Exists(b));
+		}
+		finally { Directory.Delete(root, recursive: true); }
 	}
 }

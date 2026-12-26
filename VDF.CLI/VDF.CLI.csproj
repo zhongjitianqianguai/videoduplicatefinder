@@ -20,6 +20,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\VDF.Core\VDF.Core.csproj" />
+    <!-- The streaming scan.json reader is independent of Avalonia. -->
+    <Compile Include="..\VDF.GUI\Data\ScanResultRowReader.cs" Link="Output\ScanResultRowReader.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -61,7 +61,7 @@ namespace VDF.Core.Utils {
 		/// <summary>
 		/// Removes entries that contain at least one path no longer present on
 		/// disk. Such entries are dead weight: the missing path cannot be in a
-		/// future scan, so the entry's subset condition can never be satisfied.
+		/// future scan, so the legacy exact-set condition can never be satisfied.
 		/// Returns the number of entries removed. The caller is responsible for
 		/// persisting via <see cref="SaveAsync"/>.
 		/// </summary>

@@ -13,6 +13,10 @@
   "Log.ExcludedFilesSuppressed": " (se suprimieron {0:N0} entradas del registro)",
   "Log.ExcludedFilesSummaryItem": "- {0}: {1:N0}{2}",
   "Log.DatabaseCheckpoint": "Punto de control de base de datos ({0:N0} archivos guardados en disco).",
+  "Scan.Stage.Skipped": "Archivo omitido",
+  "Scan.Stage.Validating": "Comprobando rutas en caché",
+  "Scan.Stage.Saving": "Guardando la base de datos",
+  "Scan.Stage.Partial": "Comparando fragmentos de vídeo",
   "Scan.Stage.Probing": "analizando metadatos",
   "Scan.Stage.SamplingFrames": "muestreando fotogramas",
   "Scan.Stage.AudioFingerprint": "huella de audio"

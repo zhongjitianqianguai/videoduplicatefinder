@@ -18,6 +18,7 @@
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using System.Threading;
 using VDF.Core.FFTools;
 
 namespace VDF.GUI.Utils {
@@ -35,13 +36,14 @@ namespace VDF.GUI.Utils {
 		/// way a failure on the Avalonia side still produces a valid cache entry (issue #751).
 		/// Decoding uses Avalonia/Skia; the strip JPEG is encoded via FFmpeg.
 		/// </summary>
-		public static unsafe Bitmap? JoinImages(IReadOnlyList<byte[]> encodedImages, Stream? jpegOut = null) {
+		public static unsafe Bitmap? JoinImages(IReadOnlyList<byte[]> encodedImages, Stream? jpegOut = null, CancellationToken token = default) {
 			if (encodedImages == null || encodedImages.Count == 0) return null;
 
 			var parts = new List<WriteableBitmap>(encodedImages.Count);
 			try {
 				int totalWidth = 0, maxHeight = 0;
 				foreach (var bytes in encodedImages) {
+					token.ThrowIfCancellationRequested();
 					if (bytes == null || bytes.Length == 0) continue;
 					using var ms = new MemoryStream(bytes);
 					var part = WriteableBitmap.Decode(ms);
@@ -56,6 +58,7 @@ namespace VDF.GUI.Utils {
 				byte[] strip = new byte[totalWidth * maxHeight * 4];
 				int xOffset = 0;
 				foreach (var part in parts) {
+					token.ThrowIfCancellationRequested();
 					using var fb = part.Lock();
 					int w = fb.Size.Width, h = fb.Size.Height;
 					bool isRgba = fb.Format == PixelFormat.Rgba8888;
@@ -82,7 +85,8 @@ namespace VDF.GUI.Utils {
 
 				// Encode the strip via FFmpeg. The cache write happens before the UI bitmap is
 				// decoded, preserving the cache-first guarantee.
-				byte[]? jpeg = FfmpegEngine.EncodeJpegFromBgra(strip, totalWidth, maxHeight, MaxDisplayableCompositeWidth);
+				byte[]? jpeg = FfmpegEngine.EncodeJpegFromBgra(strip, totalWidth, maxHeight, MaxDisplayableCompositeWidth,
+					cancellationToken: token);
 				if (jpeg != null) {
 					if (jpegOut != null) {
 						try {
@@ -113,9 +117,8 @@ namespace VDF.GUI.Utils {
 				}
 				return fallback;
 			}
-			catch {
-				return null;
-			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+			catch { return null; }
 			finally {
 				foreach (var part in parts)
 					part.Dispose();

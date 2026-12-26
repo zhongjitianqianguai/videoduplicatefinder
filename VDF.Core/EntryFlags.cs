@@ -30,8 +30,10 @@ namespace VDF.Core {
 		SilentAudioTrack = 128,      // File has audio but it's silent; fingerprint is all zeros and unusable
 		ReparsePoint = 256,          // File has FILE_ATTRIBUTE_REPARSE_POINT (symlink, junction, cloud placeholder)
 		ReparsePointChecked = 512,   // ReparsePoint has been populated; entries from older databases lack it
+		InvalidMediaContent = 1024,  // FFprobe identified invalid media data for this file identity
+		ProbeComparisonPending = 2048, // A recovered probe was saved before its incremental comparison was journaled
 
-		AllErrors = ThumbnailError | MetadataError | TooDark
+		AllErrors = ThumbnailError | MetadataError | TooDark | InvalidMediaContent
 	}
 
 	public static class EntryFlagExtensions {

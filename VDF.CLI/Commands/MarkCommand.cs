@@ -140,53 +140,15 @@ namespace VDF.CLI.Commands {
 
 		static void MoveToTrash(string path) {
 			// Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile with recycle option is Windows-only.
-			// For cross-platform trash support we use a best-effort approach.
+			// Other platforms share the Core trash implementation and retain files on failure.
 			if (OperatingSystem.IsWindows()) {
 				Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
 					path,
 					Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
 					Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
 			}
-			else if (OperatingSystem.IsLinux()) {
-				// XDG trash specification: move to ~/.local/share/Trash/files/
-				string trashDir = Path.Combine(
-					Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-					".local", "share", "Trash", "files");
-				Directory.CreateDirectory(trashDir);
-				// Skip trash for cross-filesystem files (e.g. network shares) to avoid downloading
-				if (!VDF.Core.Utils.FileUtils.IsOnSameFileSystem(path, trashDir)) {
-					File.Delete(path);
-					return;
-				}
-				string dest = Path.Combine(trashDir, Path.GetFileName(path));
-				// Avoid overwriting existing trash entries
-				int n = 1;
-				while (File.Exists(dest))
-					dest = Path.Combine(trashDir, $"{Path.GetFileNameWithoutExtension(path)}_{n++}{Path.GetExtension(path)}");
-				File.Move(path, dest);
-			}
-			else if (OperatingSystem.IsMacOS()) {
-				// macOS: move to ~/.Trash/
-				string trashDir = Path.Combine(
-					Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-					".Trash");
-				Directory.CreateDirectory(trashDir);
-				// Skip trash for cross-volume files to avoid cross-volume copy
-				if (!VDF.Core.Utils.FileUtils.IsOnSameFileSystem(path, trashDir)) {
-					File.Delete(path);
-					return;
-				}
-				string dest = Path.Combine(trashDir, Path.GetFileName(path));
-				int n = 1;
-				while (File.Exists(dest))
-					dest = Path.Combine(trashDir, $"{Path.GetFileNameWithoutExtension(path)}_{n++}{Path.GetExtension(path)}");
-				File.Move(path, dest);
-			}
-			else {
-				// Fallback: permanent delete with a warning
-				Console.Error.WriteLine($"Warning: trash not supported on this OS. Permanently deleting: {path}");
-				File.Delete(path);
-			}
+			else if (!VDF.Core.Utils.FileUtils.MoveToTrash(path))
+				throw new IOException("Could not move the file to trash. The original was retained; use --delete-permanent explicitly if intended.");
 		}
 
 	}

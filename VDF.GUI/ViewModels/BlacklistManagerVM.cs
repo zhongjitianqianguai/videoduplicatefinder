@@ -25,17 +25,16 @@ using VDF.GUI.Views;
 
 namespace VDF.GUI.ViewModels {
 	public sealed class BlacklistEntryVM {
-		public HashSet<string> Source { get; }
+		public PathPair Source { get; }
 		public string PathsDisplay { get; }
-		public int Count => Source.Count;
-		public BlacklistEntryVM(HashSet<string> source) {
+		public BlacklistEntryVM(PathPair source) {
 			Source = source;
-			PathsDisplay = string.Join(Environment.NewLine, source.OrderBy(p => p, StringComparer.Ordinal));
+			PathsDisplay = source.First + Environment.NewLine + source.Second;
 		}
 	}
 
 	public sealed class BlacklistManagerVM : ReactiveObject {
-		readonly List<HashSet<string>> _liveList;
+		readonly HashSet<PathPair> _liveSet;
 		readonly Func<Task> _persist;
 
 		public ObservableCollection<BlacklistEntryVM> Entries { get; } = new();
@@ -44,8 +43,8 @@ namespace VDF.GUI.ViewModels {
 		public ReactiveCommand<Unit, Unit> PruneMissingFilesCommand { get; }
 		public ReactiveCommand<Unit, Unit> ClearAllCommand { get; }
 
-		public BlacklistManagerVM(List<HashSet<string>> liveList, Func<Task> persist) {
-			_liveList = liveList;
+		public BlacklistManagerVM(HashSet<PathPair> liveSet, Func<Task> persist) {
+			_liveSet = liveSet;
 			_persist = persist;
 			RebuildEntries();
 
@@ -62,28 +61,28 @@ namespace VDF.GUI.ViewModels {
 
 		void RebuildEntries() {
 			Entries.Clear();
-			foreach (var set in _liveList)
-				Entries.Add(new BlacklistEntryVM(set));
+			foreach (var pair in _liveSet.OrderBy(pair => pair.First, PathComparer.ForCurrentPlatform).ThenBy(pair => pair.Second, PathComparer.ForCurrentPlatform))
+				Entries.Add(new BlacklistEntryVM(pair));
 			this.RaisePropertyChanged(nameof(GroupCountText));
 			this.RaisePropertyChanged(nameof(IsEmpty));
 		}
 
 		public string GroupCountText =>
-			string.Format(App.Lang["BlacklistManager.GroupCount"], _liveList.Count);
+			string.Format(App.Lang["BlacklistManager.GroupCount"], _liveSet.Count);
 
-		public bool IsEmpty => _liveList.Count == 0;
+		public bool IsEmpty => _liveSet.Count == 0;
 
 		async Task UnmarkSelectedAsync(IList? selected) {
 			if (selected == null || selected.Count == 0) return;
 			var toRemove = selected.OfType<BlacklistEntryVM>().Select(e => e.Source).ToHashSet();
-			_liveList.RemoveAll(s => toRemove.Contains(s));
+			_liveSet.ExceptWith(toRemove);
 			RebuildEntries();
 			StatusMessage = string.Empty;
 			await _persist();
 		}
 
 		async Task PruneMissingAsync() {
-			int removed = BlacklistStore.PruneMissingFiles(_liveList);
+			int removed = PairBlacklistStore.PruneMissingFiles(_liveSet);
 			RebuildEntries();
 			StatusMessage = removed > 0
 				? string.Format(App.Lang["BlacklistManager.PruneResult"], removed)
@@ -93,12 +92,12 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		async Task ClearAllAsync() {
-			if (_liveList.Count == 0) return;
+			if (_liveSet.Count == 0) return;
 			var result = await MessageBoxService.Show(
 				App.Lang["BlacklistManager.ClearAllConfirm"],
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
 			if (result != MessageBoxButtons.Yes) return;
-			_liveList.Clear();
+			_liveSet.Clear();
 			RebuildEntries();
 			StatusMessage = string.Empty;
 			await _persist();

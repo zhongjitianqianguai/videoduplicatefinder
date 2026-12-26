@@ -33,7 +33,7 @@ namespace VDF.GUI.Views {
 		public ThumbnailComparer(
 			List<LargeThumbnailDuplicateItem> duplicateItemVMs,
 			Guid? currentGroupId,
-			Func<Guid, bool, (Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?>? groupNavigator) {
+			Func<Guid, bool, Task<(Guid GroupId, List<LargeThumbnailDuplicateItem> Items)?>>? groupNavigator) {
 			DataContext = new ThumbnailComparerVM(duplicateItemVMs, currentGroupId, groupNavigator);
 			InitializeComponent();
 			Owner = ApplicationHelpers.MainWindow;

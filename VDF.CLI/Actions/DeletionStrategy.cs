@@ -76,24 +76,33 @@ namespace VDF.CLI.Actions {
 		/// </summary>
 		public static IReadOnlyList<DuplicateItem> SelectForDeletion(IEnumerable<DuplicateItem> duplicates, Strategy strategy) {
 			var toDelete = new List<DuplicateItem>();
+			var keptPaths = new HashSet<string>(VDF.Core.Utils.PathComparer.ForCurrentPlatform);
 
 			var groups = duplicates.GroupBy(d => d.GroupId);
 
 			foreach (var group in groups) {
 				var items = group.ToList();
-				if (items.Count < 2) continue;
+				if (items.Count < 2) {
+					keptPaths.UnionWith(items.Select(item => item.Path));
+					continue;
+				}
 
 				if (strategy == Strategy.HundredPercentOnly) {
 					// Skip groups that are not all 100% similar
-					if (items.Any(i => i.Similarity < 100f))
+					if (items.Any(i => i.Similarity < 100f)) {
+						keptPaths.UnionWith(items.Select(item => item.Path));
 						continue;
+					}
 				}
 
 				DuplicateItem keeper = PickKeeper(items, strategy);
+				keptPaths.Add(keeper.Path);
 				toDelete.AddRange(items.Where(i => i != keeper));
 			}
 
-			return toDelete;
+			return toDelete.Where(item => !keptPaths.Contains(item.Path))
+				.GroupBy(item => item.Path, VDF.Core.Utils.PathComparer.ForCurrentPlatform)
+				.Select(group => group.First()).ToList();
 		}
 
 		static DuplicateItem PickKeeper(List<DuplicateItem> items, Strategy strategy) =>

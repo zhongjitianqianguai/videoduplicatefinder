@@ -24,6 +24,44 @@ namespace VDF.GUI.ViewModels {
 	public partial class MainWindowVM : ReactiveObject {
 
 		DataGridCollectionView? view;
+		Dictionary<Guid, (long TotalSize, int Count)> groupSortStatistics = new();
+
+		void UpdateGroupSortStatistics(System.Collections.Specialized.NotifyCollectionChangedEventArgs change) {
+			if (change.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset) {
+				RebuildGroupSortStatistics();
+				return;
+			}
+			if (change.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Move) return;
+			if (change.OldItems != null)
+				foreach (DuplicateItemVM item in change.OldItems) {
+					var groupId = item.ItemInfo.GroupId;
+					if (!groupSortStatistics.TryGetValue(groupId, out var current)) continue;
+					if (current.Count <= 1) groupSortStatistics.Remove(groupId);
+					else groupSortStatistics[groupId] = (checked(current.TotalSize - item.ItemInfo.SizeLong), current.Count - 1);
+				}
+			if (change.NewItems != null)
+				foreach (DuplicateItemVM item in change.NewItems) {
+					var groupId = item.ItemInfo.GroupId;
+					groupSortStatistics.TryGetValue(groupId, out var current);
+					groupSortStatistics[groupId] = (checked(current.TotalSize + item.ItemInfo.SizeLong), checked(current.Count + 1));
+				}
+		}
+
+		(long TotalSize, int Count) GetGroupSortStatistics(Guid groupId) =>
+			groupSortStatistics.TryGetValue(groupId, out var statistics) ? statistics : default;
+
+		void RebuildGroupSortStatistics() {
+			var statistics = new Dictionary<Guid, (long TotalSize, int Count)>();
+			foreach (DuplicateItemVM item in Duplicates) {
+				Guid groupId = item.ItemInfo.GroupId;
+				long size = item.ItemInfo.SizeLong;
+				if (statistics.TryGetValue(groupId, out var current))
+					statistics[groupId] = (checked(current.TotalSize + size), checked(current.Count + 1));
+				else
+					statistics[groupId] = (size, 1);
+			}
+			groupSortStatistics = statistics;
+		}
 
 		public SortOrderOption[] SortOrders { get; private set; }
 
@@ -38,56 +76,26 @@ namespace VDF.GUI.ViewModels {
 		}
 		public sealed class GroupTotalSizeComparer : System.Collections.IComparer {
 		readonly MainWindowVM mainVM;
-		private readonly Dictionary<Guid, long> guidMap = new();
 		public GroupTotalSizeComparer(MainWindowVM vm) => mainVM = vm;
 		public int Compare(object? x, object? y) {
 			if (x == null || y == null)
 				return -1;
 			var dupX = (DuplicateItemVM)x;
 			var dupY = (DuplicateItemVM)y;
-			long totalSizeX, totalSizeY;
-			if (guidMap.ContainsKey(dupX.ItemInfo.GroupId)) {
-				totalSizeX = guidMap[dupX.ItemInfo.GroupId];
-			}
-			else {
-				totalSizeX = mainVM.Duplicates.Where(a => a.ItemInfo.GroupId == dupX.ItemInfo.GroupId).Sum(a => a.ItemInfo.SizeLong);
-				guidMap[dupX.ItemInfo.GroupId] = totalSizeX;
-			}
-			if (guidMap.ContainsKey(dupY.ItemInfo.GroupId)) {
-				totalSizeY = guidMap[dupY.ItemInfo.GroupId];
-			}
-			else {
-				totalSizeY = mainVM.Duplicates.Where(a => a.ItemInfo.GroupId == dupY.ItemInfo.GroupId).Sum(a => a.ItemInfo.SizeLong);
-				guidMap[dupY.ItemInfo.GroupId] = totalSizeY;
-			}
-			return totalSizeX.CompareTo(totalSizeY);
+			return mainVM.GetGroupSortStatistics(dupX.ItemInfo.GroupId).TotalSize
+				.CompareTo(mainVM.GetGroupSortStatistics(dupY.ItemInfo.GroupId).TotalSize);
 		}
 	}
 	public sealed class GroupSizeComparer : System.Collections.IComparer {
 			readonly MainWindowVM mainVM;
-			private readonly Dictionary<Guid, int> guidMap = new();
 			public GroupSizeComparer(MainWindowVM vm) => mainVM = vm;
 			public int Compare(object? x, object? y) {
 				if (x == null || y == null)
 					return -1;
 				var dupX = (DuplicateItemVM)x;
 				var dupY = (DuplicateItemVM)y;
-				int groupSizeX, groupSizeY;
-				if (guidMap.ContainsKey(dupX.ItemInfo.GroupId)) {
-					groupSizeX = guidMap[dupX.ItemInfo.GroupId];
-				}
-				else {
-					groupSizeX = mainVM.Duplicates.Where(a => a.ItemInfo.GroupId == dupX.ItemInfo.GroupId).Count();
-					guidMap[dupX.ItemInfo.GroupId] = groupSizeX;
-				}
-				if (guidMap.ContainsKey(dupY.ItemInfo.GroupId)) {
-					groupSizeY = guidMap[dupY.ItemInfo.GroupId];
-				}
-				else {
-					groupSizeY = mainVM.Duplicates.Where(a => a.ItemInfo.GroupId == dupY.ItemInfo.GroupId).Count();
-					guidMap[dupY.ItemInfo.GroupId] = groupSizeY;
-				}
-				return groupSizeX.CompareTo(groupSizeY);
+				return mainVM.GetGroupSortStatistics(dupX.ItemInfo.GroupId).Count
+					.CompareTo(mainVM.GetGroupSortStatistics(dupY.ItemInfo.GroupId).Count);
 			}
 		}
 		public FileTypeFilterOption[] TypeFilters { get; } = {
@@ -104,6 +112,7 @@ namespace VDF.GUI.ViewModels {
 				if (value.Name == _FileType.Name) return;
 				_FileType = value;
 				this.RaisePropertyChanged(nameof(FileType));
+				if (RefreshIndexedQuery()) return;
 				view?.Refresh();
 			}
 		}
@@ -113,6 +122,15 @@ namespace VDF.GUI.ViewModels {
 			get => _SortOrder;
 			set {
 				if (value.Name == _SortOrder.Name) return;
+				if (indexedResults != null) {
+					_SortOrder = value;
+					SettingsFile.Instance.LastSortOrder = value.Name;
+					this.RaisePropertyChanged(nameof(SortOrder));
+					RefreshIndexedQuery();
+					return;
+				}
+				EnsureGeneralGrouping();
+				RebuildGroupSortStatistics();
 				_SortOrder = value;
 				SettingsFile.Instance.LastSortOrder = value.Name;
 				this.RaisePropertyChanged(nameof(SortOrder));
@@ -129,6 +147,7 @@ namespace VDF.GUI.ViewModels {
 			set {
 				if (value == _FilterGroupsWithCheckedItems) return;
 				this.RaiseAndSetIfChanged(ref _FilterGroupsWithCheckedItems, value);
+				if (RefreshIndexedQuery()) return;
 				view?.Refresh();
 			}
 		}
@@ -139,6 +158,7 @@ namespace VDF.GUI.ViewModels {
 			set {
 				if (value == _IsFilterEnabled) return;
 				this.RaiseAndSetIfChanged(ref _IsFilterEnabled, value);
+				if (RefreshIndexedQuery()) return;
 				view?.Refresh();
 			}
 		}
@@ -183,6 +203,7 @@ namespace VDF.GUI.ViewModels {
 			set {
 				if (value == _FilterSimilarityFrom) return;
 				this.RaiseAndSetIfChanged(ref _FilterSimilarityFrom, value);
+				if (RefreshIndexedQuery()) return;
 				view?.Refresh();
 			}
 		}
@@ -192,6 +213,7 @@ namespace VDF.GUI.ViewModels {
 			set {
 				if (value == _FilterSimilarityTo) return;
 				this.RaiseAndSetIfChanged(ref _FilterSimilarityTo, value);
+				if (RefreshIndexedQuery()) return;
 				view?.Refresh();
 			}
 		}

@@ -27,8 +27,15 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		private readonly int _streamIndex;
 		private readonly AVIOInterruptCB_callback _interruptCbDelegate;
 		private readonly long _deadlineTicks;
+		private readonly CancellationToken _cancellationToken;
 
-		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000) {
+		public VideoStreamDecoder(
+			string url,
+			AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE,
+			int timeoutMs = 15_000,
+			CancellationToken cancellationToken = default) {
+			_cancellationToken = cancellationToken;
+			cancellationToken.ThrowIfCancellationRequested();
 			_pFormatContext = ffmpeg.avformat_alloc_context();
 			if (_pFormatContext == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVFormatContext.");
@@ -37,7 +44,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// timeout expires.  This lets Dispose() run normally and release the
 			// file handle — unlike killing a thread, which would leak it.
 			_deadlineTicks = Stopwatch.GetTimestamp() + (long)(timeoutMs / 1000.0 * Stopwatch.Frequency);
-			_interruptCbDelegate = _ => Stopwatch.GetTimestamp() > _deadlineTicks ? 1 : 0;
+			_interruptCbDelegate = _ =>
+				_cancellationToken.IsCancellationRequested || Stopwatch.GetTimestamp() > _deadlineTicks ? 1 : 0;
 			_pFormatContext->interrupt_callback = new AVIOInterruptCB { callback = _interruptCbDelegate };
 
 			_pReceivedFrame = ffmpeg.av_frame_alloc();
@@ -50,6 +58,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			int openRet = ffmpeg.avformat_open_input(&pFormatContext, url, null, null);
 			_pFormatContext = pFormatContext;
 			openRet.ThrowExceptionIfError();
+			cancellationToken.ThrowIfCancellationRequested();
 			ffmpeg.avformat_find_stream_info(_pFormatContext, null).ThrowExceptionIfError();
 			AVCodec* codec = null;
 

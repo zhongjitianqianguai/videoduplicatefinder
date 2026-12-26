@@ -30,6 +30,8 @@ namespace VDF.GUI.ViewModels {
 		public QualityOrderVM() {
 			var saved = ApplicationHelpers.MainWindowDataContext.QualityCriteriaOrder;
 			var merged = new List<string>(saved);
+			if (!merged.Contains("Original source"))
+				merged.Insert(0, "Original source");
 			foreach (var name in MainWindowVM.QualityCriteriaMap.Keys)
 				if (!merged.Contains(name))
 					merged.Add(name);

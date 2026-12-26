@@ -56,7 +56,11 @@ namespace VDF.Core.Utils {
 		static readonly FrozenSet<string> AllExtensionSet = VideoExtensions.Concat(ImageExtensions).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 		internal static bool IsVideoExtension(string extension) => VideoExtensionSet.Contains(extension);
 		internal static bool IsMediaExtension(string extension) => AllExtensionSet.Contains(extension);
-		internal static List<FileInfo> GetFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken) {
+		internal static List<FileInfo> GetFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken, bool excludeGeneratedFrames = true, Func<string, bool>? newlyExcluded = null) =>
+			EnumerateFilesRecursive(initial, ignoreReadonly, ignoreReparsePoints, recursive, includeImages,
+				excludeFolders, cancellationToken, excludeGeneratedFrames, newlyExcluded).ToList();
+
+		internal static IEnumerable<FileInfo> EnumerateFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken, bool excludeGeneratedFrames = true, Func<string, bool>? newlyExcluded = null) {
 			EnumerationOptions enumerationOptions = new() {
 				IgnoreInaccessible = true,
 				AttributesToSkip = FileAttributes.System
@@ -72,26 +76,36 @@ namespace VDF.Core.Utils {
 			var extensionLookup = (includeImages ? AllExtensionSet : VideoExtensionSet)
 				.GetAlternateLookup<ReadOnlySpan<char>>();
 
-			List<FileInfo> files = new();
-			Queue<DirectoryInfo> subFolders = new();
-			subFolders.Enqueue(new(initial));
+			var root = new DirectoryInfo(initial);
+			var subFolders = new Queue<(DirectoryInfo Folder, DirectoryBranch? Ancestry)>();
+			subFolders.Enqueue((root, null));
+			bool reportedUnknown = false;
 
 			while (subFolders.Count > 0) {
 				if (cancellationToken.IsCancellationRequested)
 					break;
-				DirectoryInfo currentFolder = subFolders.Dequeue();
+				var (currentFolder, ancestry) = subFolders.Dequeue();
+				var parentBranch = ancestry;
+				string folder = currentFolder.FullName;
+				if (newlyExcluded?.Invoke(folder) == true) continue;
+				var files = new List<FileInfo>();
+				var children = new List<DirectoryInfo>();
 				try {
-
-					files.AddRange(new FileSystemEnumerable<FileInfo>(currentFolder.FullName,
-						(ref FileSystemEntry entry) => (FileInfo)entry.ToFileSystemInfo(),
+					foreach (var item in new FileSystemEnumerable<FileSystemInfo>(folder,
+						(ref FileSystemEntry entry) => entry.ToFileSystemInfo(),
 						enumerationOptions) {
 						ShouldIncludePredicate = (ref FileSystemEntry entry) =>
-							!entry.IsDirectory && extensionLookup.Contains(Path.GetExtension(entry.FileName))
-					});
-
-					if (!recursive)
-						break;
-					foreach (DirectoryInfo subFolder in currentFolder.EnumerateDirectories("*", enumerationOptions)
+							entry.IsDirectory ? recursive : extensionLookup.Contains(Path.GetExtension(entry.FileName)) &&
+							(!excludeGeneratedFrames || !GeneratedFramesFilter.IsGeneratedFramesVideo(entry.FileName))
+					}) {
+						if (cancellationToken.IsCancellationRequested) break;
+						if (item is DirectoryInfo child) children.Add(child);
+						else {
+							if (newlyExcluded?.Invoke(folder) == true) break;
+							files.Add((FileInfo)item);
+						}
+					}
+					foreach (DirectoryInfo subFolder in children
 						.Where(d => !excludeFolders.Any(x => {
 							if (x.IndexOfAny(['*', '?']) < 0)
 								return d.FullName.Equals(x, StringComparison.OrdinalIgnoreCase);
@@ -102,17 +116,97 @@ namespace VDF.Core.Utils {
 						}))) {
 						if (cancellationToken.IsCancellationRequested)
 							break;
-						subFolders.Enqueue(subFolder);
+						if (newlyExcluded?.Invoke(folder) == true) break;
+						// Ordinary trees never need a physical identity lookup. Once a
+						// link has left the tree, even an ordinary child can lead back
+						// into it, so keep checking that branch until traversal ends.
+						if (ancestry == null && (subFolder.Attributes & FileAttributes.ReparsePoint) == 0) {
+							subFolders.Enqueue((subFolder, null));
+							continue;
+						}
+						parentBranch ??= DirectoryBranch.FromParents(currentFolder, root);
+						var childBranch = parentBranch.Child(subFolder);
+						bool? loop = childBranch.ReturnsToAncestor();
+						if (loop == true) {
+							Logger.Instance.TryInfo($"Skipping recursive directory path '{subFolder.FullName}'.");
+							continue;
+						}
+						if (loop == null && !reportedUnknown) {
+							Logger.Instance.TryInfo($"Cannot verify all directory identities under '{root.FullName}'. " +
+								$"Continuing with unresolved paths, first seen at '{subFolder.FullName}'.");
+							reportedUnknown = true;
+						}
+						subFolders.Enqueue((subFolder, childBranch));
 					}
 				}
 				catch (DirectoryNotFoundException) { }
 				catch (Exception e) {
-					Logger.Instance.Info($"Failed to enumerate '{currentFolder.FullName}' because of: {e}");
+					Logger.Instance.TryInfo($"Failed to enumerate '{currentFolder.FullName}' because of: {e}");
+				}
+				foreach (var file in files) {
+					if (cancellationToken.IsCancellationRequested) yield break;
+					yield return file;
 				}
 			}
+		}
 
-			return files;
+		internal static bool LinksToAncestor(DirectoryInfo link, DirectoryInfo parent, DirectoryInfo root) =>
+			DirectoryBranch.FromParents(parent, root).Child(link).ReturnsToAncestor() == true;
 
+		// Siblings share their immutable chain, never a global visited set.
+		// st_dev/inode and volume/file index are local to their own filesystem.
+		internal sealed class DirectoryBranch(DirectoryInfo directory, DirectoryBranch? previous, HardLinkUtils.DirectoryIdentity? id) {
+			readonly DirectoryInfo folder = directory;
+			readonly DirectoryBranch? parent = previous;
+			readonly HardLinkUtils.DirectoryIdentity? identity = id;
+			bool triedResolve;
+			string? resolvedPath;
+
+			internal static DirectoryBranch FromParents(DirectoryInfo parent, DirectoryInfo root) {
+				var folders = new Stack<DirectoryInfo>();
+				for (DirectoryInfo? current = parent; current != null; current = current.Parent) {
+					folders.Push(current);
+					if (PathComparer.ForCurrentPlatform.Equals(current.FullName, root.FullName)) break;
+				}
+				DirectoryBranch? branch = null;
+				foreach (var item in folders)
+					branch = new DirectoryBranch(item, branch, HardLinkUtils.TryGetDirectoryIdentity(item.FullName));
+				return branch!;
+			}
+
+			internal DirectoryBranch Child(DirectoryInfo child) =>
+				new(child, this, HardLinkUtils.TryGetDirectoryIdentity(child.FullName));
+
+			internal bool? ReturnsToAncestor() {
+				bool? result = false;
+				for (var ancestor = parent; ancestor != null; ancestor = ancestor.parent) {
+					if (identity != null && ancestor.identity != null) {
+						if (identity == ancestor.identity) return true;
+						continue;
+					}
+					// Only an exact resolved path can prove a cycle without IDs.
+					// Different spellings may be aliases. Keep them and report uncertainty.
+					if (folder.FullName == ancestor.folder.FullName ||
+						ResolvePath() is { } path && (path == ancestor.folder.FullName || path == ancestor.ResolvePath())) return true;
+					result = null;
+				}
+				return result;
+			}
+
+			string? ResolvePath() {
+				if (triedResolve) return resolvedPath;
+				triedResolve = true;
+				try {
+					if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) {
+						var target = folder.ResolveLinkTarget(returnFinalTarget: true);
+						if (target != null) resolvedPath = Path.TrimEndingDirectorySeparator(target.FullName);
+					}
+					else if (parent == null) resolvedPath = Path.TrimEndingDirectorySeparator(folder.FullName);
+					else if (parent.ResolvePath() is { } path) resolvedPath = Path.Combine(path, folder.Name);
+				}
+				catch (Exception ex) when (FileAvailability.IsUnavailableException(ex)) { }
+				return resolvedPath;
+			}
 		}
 
 		/// <summary>
@@ -224,7 +318,7 @@ namespace VDF.Core.Utils {
 		/// <summary>
 		/// Moves a file to the system trash/recycle bin on Linux and macOS.
 		/// Returns true if the file was successfully moved to trash, false if trash is unavailable
-		/// (caller should fall back to permanent deletion).
+		/// (the caller must retain the file and report failure).
 		/// Not intended for Windows — use SHFileOperation there.
 		/// </summary>
 		internal static bool MoveToTrash(string filePath) {
@@ -307,7 +401,7 @@ namespace VDF.Core.Utils {
 		static bool MoveToTrashMacOS(string filePath) {
 			// ~/.Trash is the standard macOS trash for the home volume.
 			// For files on other volumes, macOS uses <volume>/.Trashes/<uid>/ — but that
-			// requires cross-volume copy+delete. Fall back to permanent deletion in that case.
+			// requires a volume-specific trash implementation. Retain the file if unavailable.
 			string trashDir = Path.Combine(
 				Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
 

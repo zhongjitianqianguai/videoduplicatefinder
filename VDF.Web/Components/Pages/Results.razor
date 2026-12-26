@@ -10,38 +10,23 @@
 <h1>Duplicate Groups</h1>
 
 @{
-    var allDuplicates = Scan.Duplicates;
     var filteredGroups = GetFilteredGroups();
-    long totalSize = 0, potentialSavings = 0;
-    int totalFiles = 0;
-    foreach (var g in filteredGroups) {
-        long groupTotal = 0, largest = 0;
-        foreach (var i in g) {
-            totalFiles++;
-            long s = Math.Max(0, i.SizeLong);
-            groupTotal += s;
-            if (s > largest) largest = s;
-        }
-        totalSize += groupTotal;
-        potentialSavings += groupTotal - largest;
-    }
-    long selectedSize = _selected.Sum(i => Math.Max(0, i.SizeLong));
-    int renderIndex = 0;
+    int pageEnd = Math.Min(PageStart + GroupsPerPage, filteredGroups.Count);
 }
 
-@if (!allDuplicates.Any()) {
+@if (_allGroups.Count == 0) {
     <p>No duplicates found. <a href="/">Run a scan</a> first.</p>
 }
 else {
-    <div class="results-toolbar" @onkeydown="OnKeyDown" tabindex="0">
-        <input class="search-box" @bind="_search" @bind:event="oninput"
+    <div class="results-toolbar" @ref="_keyboardHost" @onkeydown="OnKeyDown" tabindex="0">
+        <input class="search-box" @bind="_search" @bind:event="oninput" @onkeydown:stopPropagation
                placeholder="Filter by path (* and ? wildcards)..." />
         @if (!string.IsNullOrEmpty(_search)) {
             <button @onclick="() => _search = string.Empty">&#x2715;</button>
         }
         <span class="result-count">
-            @filteredGroups.Count group(s), @totalFiles file(s), @FormatSize(totalSize) — potential savings @FormatSize(potentialSavings)
-            @if (_selected.Count > 0) { <text> — @_selected.Count selected (@FormatSize(selectedSize))</text> }
+            @filteredGroups.Count group(s), @_totalFiles file(s), @FormatSize(_totalSize) — potential savings @FormatSize(_potentialSavings)
+            @if (_selected.Count > 0) { <text> — @_selected.Count selected (@FormatSize(_selectedSize))</text> }
         </span>
 
         @* Auto-select dropdown *@
@@ -128,18 +113,25 @@ else {
         <div class="@(_operationFailed ? "error-box" : "info-box")">@_operationMsg</div>
     }
 
-    @foreach (var group in filteredGroups) {
+    @if (PageCount > 1) {
+        @Pagination
+    }
+
+    @for (int index = PageStart; index < pageEnd; index++) {
+        int groupIndex = index;
+        var group = filteredGroups[groupIndex];
         var groupId = group.Key;
-        var sortedItems = SortItems(group.ToList());
-        bool allGroupSelected = sortedItems.All(i => _selected.Contains(i));
         bool isCollapsed = _collapsedGroups.Contains(groupId);
-        float maxSimilarity = sortedItems.Max(i => i.Similarity);
-        long groupSize = sortedItems.Sum(i => Math.Max(0, i.SizeLong));
-        int groupIndex = renderIndex++;
-        int hiddenCount = sortedItems.Count(i => _hiddenItems.Contains(i.Path));
+        var cards = isCollapsed ? null : GetCards(group);
+        var sortedItems = cards?.Items ?? group.Items;
+        bool allGroupSelected = _selected.Count != 0 && sortedItems.All(_selected.Contains);
+        float maxSimilarity = group.MaxSimilarity;
+        long groupSize = group.Size;
+        int hiddenCount = isCollapsed || _hiddenItems.Count == 0 ? 0 : sortedItems.Count(i => _hiddenItems.Contains(i.Path));
         var hoveredMetric = _hoveredMetrics.GetValueOrDefault(groupId);
 
-        <div class="dup-group @(groupIndex == _focusedGroup ? "focused" : "")" @key="groupId">
+        <div class="dup-group @(groupIndex == _focusedGroup ? "focused" : "")" @key="groupId"
+             tabindex="0" @onkeydown="OnKeyDown" @onfocusin="() => _focusedGroup = groupIndex">
             <div class="dup-group-header">
                 <label class="group-select-all">
                     <input type="checkbox" checked="@allGroupSelected"
@@ -150,9 +142,9 @@ else {
                     @maxSimilarity.ToString("F1")% similar
                 </span>
                 <div class="group-actions">
-                    <select class="group-sort" title="Sort cards"
+                    <select class="group-sort" title="Sort cards" value="@_groupSorts.GetValueOrDefault(groupId)" @onkeydown:stopPropagation
                             @onchange="e => SetGroupSort(groupId, e.Value?.ToString())">
-                        <option value="" selected="@(!_groupSorts.ContainsKey(groupId))">Sort by…</option>
+                        <option value="">Sort by…</option>
                         <option value="similarity">Similarity</option>
                         <option value="size">Size</option>
                         <option value="duration">Duration</option>
@@ -161,8 +153,8 @@ else {
                         <option value="date">Date</option>
                         <option value="name">Name</option>
                     </select>
-                    <button class="compare-btn" @onclick="() => OpenCompare(sortedItems)" title="Compare fullsize">Compare</button>
-                    <button @onclick="() => KeepBest(sortedItems)" title="Select all except best quality">Keep Best</button>
+                    <button class="compare-btn" @onclick="() => OpenCompare(GetCards(group).Items)" title="Compare fullsize">Compare</button>
+                    <button @onclick="() => KeepBest(GetCards(group).Items)" title="Select all except best quality">Keep Best</button>
                     <button class="collapse-toggle" @onclick="() => ToggleCollapse(groupId)" title="@(isCollapsed ? "Expand" : "Collapse")">
                         @(isCollapsed ? "\u25B6" : "\u25BC")
                     </button>
@@ -217,7 +209,7 @@ else {
                                             <span class="meta-label">Res</span>
                                             <span class="meta-value @MetaClass(item.IsBestFrameSize, hoveredMetric == MetricResolution && !item.IsBestFrameSize)">
                                                 @if (hoveredMetric == MetricResolution && !item.IsBestFrameSize) {
-                                                    @RelativeResolution(item, sortedItems)
+                                                    @RelativeResolution(item, cards!.Resolution)
                                                 } else {
                                                     @(item.FrameSize ?? "?")
                                                 }
@@ -228,7 +220,7 @@ else {
                                             <span class="meta-label">Dur</span>
                                             <span class="meta-value @MetaClass(item.IsBestDuration, hoveredMetric == MetricDuration && !item.IsBestDuration)">
                                                 @if (hoveredMetric == MetricDuration && !item.IsBestDuration) {
-                                                    @RelativeDuration(item, sortedItems)
+                                                    @RelativeDuration(item, cards!.Duration)
                                                 } else {
                                                     @item.Duration.ToString(@"hh\:mm\:ss")
                                                 }
@@ -239,7 +231,7 @@ else {
                                             <span class="meta-label">Bitrate</span>
                                             <span class="meta-value @MetaClass(item.IsBestBitRateKbs, hoveredMetric == MetricBitrate && !item.IsBestBitRateKbs)">
                                                 @if (hoveredMetric == MetricBitrate && !item.IsBestBitRateKbs) {
-                                                    @RelativePercentage(item.BitRateKbs, sortedItems.Where(i => i.IsBestBitRateKbs).Select(i => i.BitRateKbs).FirstOrDefault())
+                                                    @RelativePercentage(item.BitRateKbs, cards!.BitRate)
                                                 } else {
                                                     @item.BitRateKbs<text> kbps</text>
                                                 }
@@ -250,7 +242,7 @@ else {
                                             <span class="meta-label">FPS</span>
                                             <span class="meta-value @MetaClass(item.IsBestFps, hoveredMetric == MetricFps && !item.IsBestFps)">
                                                 @if (hoveredMetric == MetricFps && !item.IsBestFps) {
-                                                    @RelativePercentageFloat(item.Fps, sortedItems.Where(i => i.IsBestFps).Select(i => i.Fps).FirstOrDefault())
+                                                    @RelativePercentageFloat(item.Fps, cards!.Fps)
                                                 } else {
                                                     @item.Fps.ToString("F2")
                                                 }
@@ -276,7 +268,7 @@ else {
                                         <span class="meta-label">Size</span>
                                         <span class="meta-value @MetaClass(item.IsBestSize, hoveredMetric == MetricSize && !item.IsBestSize)">
                                             @if (hoveredMetric == MetricSize && !item.IsBestSize) {
-                                                @RelativePercentageLong(item.SizeLong, sortedItems.Where(i => i.IsBestSize).Select(i => i.SizeLong).FirstOrDefault())
+                                                @RelativePercentageLong(item.SizeLong, cards!.Size)
                                             } else {
                                                 @FormatSize(item.SizeLong)
                                             }
@@ -304,6 +296,9 @@ else {
                 </div>
             }
         </div>
+    }
+    @if (PageCount > 1) {
+        @Pagination
     }
 }
 
@@ -457,6 +452,14 @@ else {
                     StateHasChanged();
                 }
             }
+            if (_scrollPending) {
+                _scrollPending = false;
+                if (_focusedGroup >= PageStart && _focusedGroup < _filteredGroups.Count) {
+                    // The originating card may have just left the DOM on a page turn.
+                    await _keyboardHost.FocusAsync(preventScroll: true);
+                    await JS.InvokeVoidAsync("vdf.scrollToGroup", _focusedGroup - PageStart);
+                }
+            }
             await JS.InvokeVoidAsync("vdf.initLazyThumbs");
             if (_compareVisible && _compareMode == CompareMode.Swipe)
                 await JS.InvokeVoidAsync("vdf.initSwipe");
@@ -470,49 +473,48 @@ else {
     }
 
     // === Selection ===
-    void ToggleItem(DuplicateItem item) {
-        if (!_selected.Remove(item))
-            _selected.Add(item);
+    void SetSelected(DuplicateItem item, bool select) {
+        if (select ? _selected.Add(item) : _selected.Remove(item))
+            _selectedSize += select ? Math.Max(0L, item.SizeLong) : -Math.Max(0L, item.SizeLong);
     }
 
+    void ToggleItem(DuplicateItem item) => SetSelected(item, !_selected.Contains(item));
+
     void ToggleGroup(IEnumerable<DuplicateItem> items, bool select) {
-        foreach (var item in items) {
-            if (select) _selected.Add(item);
-            else _selected.Remove(item);
-        }
+        foreach (var item in items) SetSelected(item, select);
     }
 
     void InvertSelection() {
         _autoSelectOpen = false;
-        foreach (var item in Scan.Duplicates.ToList()) {
-            if (!_selected.Remove(item))
-                _selected.Add(item);
-        }
+        GetFilteredGroups();
+        foreach (var group in _allGroups)
+            foreach (var item in group.Items) ToggleItem(item);
     }
 
     void ClearSelection() {
         _autoSelectOpen = false;
         _selected.Clear();
+        _selectedSize = 0;
     }
 
     // === Remove / Delete / Move ===
     void RemoveSelected() {
         Scan.RemoveFromResults(_selected.ToList());
-        _selected.Clear();
+        ClearSelection();
         ShowMsg("Removed from results list.", false);
     }
 
     void RemoveSingle(DuplicateItem item) {
         HideContextMenu();
         Scan.RemoveFromResults(new List<DuplicateItem> { item });
-        _selected.Remove(item);
+        SetSelected(item, false);
     }
 
     async Task ExecuteDelete(bool permanent) {
         _confirmDelete = false;
         _confirmDeletePermanent = false;
         var toDelete = _selected.ToList();
-        _selected.Clear();
+        ClearSelection();
         var result = await Scan.DeleteItemsAsync(toDelete, permanent);
         ShowOpResult($"{result.Done} file(s) {(permanent ? "permanently deleted" : "moved to trash")}", result);
     }
@@ -520,7 +522,7 @@ else {
     async Task MoveSelected() {
         _showMovePanel = false;
         var toMove = _selected.ToList();
-        _selected.Clear();
+        ClearSelection();
         var result = await Scan.MoveItemsAsync(toMove, _moveDestination);
         ShowOpResult($"{result.Done} file(s) moved to '{_moveDestination}'", result);
     }
@@ -528,7 +530,7 @@ else {
     async Task CreateLinksSelected() {
         _showLinkPanel = false;
         var toLink = _selected.ToList();
-        _selected.Clear();
+        ClearSelection();
         var result = await Scan.CreateLinksAsync(toLink, _linkHard);
         ShowOpResult($"{result.Done} file(s) replaced with {(_linkHard ? "hardlinks" : "symlinks")}", result);
     }
@@ -599,8 +601,8 @@ else {
     }
 
     void CollapseAll() {
-        foreach (var g in Scan.Duplicates.Select(d => d.GroupId).Distinct())
-            _collapsedGroups.Add(g);
+        GetFilteredGroups();
+        foreach (var group in _allGroups) _collapsedGroups.Add(group.Key);
     }
 
     void ExpandAll() => _collapsedGroups.Clear();
@@ -629,7 +631,10 @@ else {
         _ = JS.InvokeVoidAsync("vdf.setCompareMode", mode.ToString());
     }
 
-    void CloseCompare() => _compareVisible = false;
+    void CloseCompare() {
+        _compareVisible = false;
+        _compareItems = null;
+    }
 
     async Task InitSwipeIfNeeded() {
         if (_compareMode == CompareMode.Swipe)
@@ -649,10 +654,20 @@ else {
     // === QoL: Keep Best ===
     void KeepBest(List<DuplicateItem> items) {
         if (items.Count < 2) return;
-        var keeper = PickHighestQuality(items);
+        GetFilteredGroups();
+        SelectExceptKeeper(items, PickHighestQuality(items));
+        PreserveAutomaticKeepers();
+    }
+
+    void SelectExceptKeeper(List<DuplicateItem> items, DuplicateItem keeper) {
         foreach (var item in items)
-            if (item.Path != keeper.Path)
-                _selected.Add(item);
+            SetSelected(item, !VDF.Core.Utils.PathComparer.ForCurrentPlatform.Equals(item.Path, keeper.Path));
+    }
+
+    // A path kept in any overlapping group must not be deleted from another.
+    void PreserveAutomaticKeepers() {
+        foreach (var rows in _sharedPaths.Values)
+            if (rows.Exists(item => !_selected.Contains(item))) ToggleGroup(rows, false);
     }
 
     // === QoL: Sort Within Group ===
@@ -685,9 +700,7 @@ else {
     void SetHoveredMetric(Guid groupId, string metric) => _hoveredMetrics[groupId] = metric;
     void ClearHoveredMetric(Guid groupId) => _hoveredMetrics.Remove(groupId);
 
-    string RelativeDuration(DuplicateItem item, List<DuplicateItem> group) {
-        var best = group.Where(i => i.IsBestDuration).Select(i => i.Duration).FirstOrDefault();
-        if (best == TimeSpan.Zero) best = group.Max(i => i.Duration);
+    string RelativeDuration(DuplicateItem item, TimeSpan best) {
         var diff = item.Duration - best;
         if (Math.Abs(diff.TotalSeconds) < 1) return "=";
         string sign = diff < TimeSpan.Zero ? "-" : "+";
@@ -697,9 +710,7 @@ else {
         return $"{sign}{abs.TotalSeconds:F0}s";
     }
 
-    string RelativeResolution(DuplicateItem item, List<DuplicateItem> group) {
-        int bestPixels = group.Where(i => i.IsBestFrameSize).Select(i => i.FrameSizeInt).FirstOrDefault();
-        if (bestPixels == 0) bestPixels = group.Max(i => i.FrameSizeInt);
+    string RelativeResolution(DuplicateItem item, int bestPixels) {
         if (bestPixels == 0) return "?";
         if (item.FrameSizeInt == bestPixels) return "=";
         double pct = (double)(item.FrameSizeInt - bestPixels) / bestPixels * 100;
@@ -735,22 +746,148 @@ else {
 
     static string SimilarityClass(float sim) => sim >= 99f ? "high" : sim >= 90f ? "medium" : "low";
 
-    // === Filtering ===
-    List<IGrouping<Guid, DuplicateItem>> GetFilteredGroups() =>
-        Scan.Duplicates
-            .GroupBy(d => d.GroupId)
-            .Where(g => string.IsNullOrEmpty(_search) || g.Any(i => PathMatchesFilter(i.Path, _search)))
-            .OrderBy(g => g.Key)
-            .ToList();
+    const int GroupsPerPage = 25;
+    long _loadedVersion = long.MinValue;
+    string? _filteredSearch;
+    List<ResultGroup> _allGroups = new();
+    List<ResultGroup> _filteredGroups = new();
+    readonly Dictionary<string, List<DuplicateItem>> _sharedPaths = new(VDF.Core.Utils.PathComparer.ForCurrentPlatform);
+    long _totalSize, _potentialSavings, _selectedSize;
+    int _totalFiles;
+    int _pageIndex;
+    int PageStart => _pageIndex * GroupsPerPage;
+    int PageCount => Math.Max(1, (_filteredGroups.Count + GroupsPerPage - 1) / GroupsPerPage);
+    bool _scrollPending;
+    ElementReference _keyboardHost;
 
-    // Substring match by default; * and ? switch to wildcard matching (same rules as the GUI filter).
-    static bool PathMatchesFilter(string path, string needle) {
-        if (needle.IndexOfAny(['*', '?']) < 0)
-            return path.Contains(needle, StringComparison.OrdinalIgnoreCase);
-        string pattern = needle;
-        if (!pattern.StartsWith('*')) pattern = "*" + pattern;
-        if (!pattern.EndsWith('*')) pattern += "*";
-        return System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, path);
+    RenderFragment Pagination => @<nav class="action-panel" aria-label="Result pages" @onkeydown="OnKeyDown">
+        <button disabled="@(_pageIndex == 0)" @onclick="() => ChangePage(0)">First</button>
+        <button disabled="@(_pageIndex == 0)" @onclick="() => ChangePage(_pageIndex - 1)">Previous</button>
+        <label>Page
+            <input type="number" min="1" max="@PageCount" style="width: 6rem" value="@(_pageIndex + 1)"
+                   @onkeydown:stopPropagation @onchange="JumpToPage" />
+            of @PageCount
+        </label>
+        <button disabled="@(_pageIndex + 1 == PageCount)" @onclick="() => ChangePage(_pageIndex + 1)">Next</button>
+        <button disabled="@(_pageIndex + 1 == PageCount)" @onclick="() => ChangePage(PageCount - 1)">Last</button>
+    </nav>;
+
+    void JumpToPage(ChangeEventArgs e) {
+        if (int.TryParse(e.Value?.ToString(), out int page)) ChangePage(Math.Clamp(page, 1, PageCount) - 1);
+    }
+
+    void ChangePage(int page) {
+        _pageIndex = Math.Clamp(page, 0, PageCount - 1);
+        _focusedGroup = _filteredGroups.Count == 0 ? -1 : PageStart;
+        _scrollPending = _focusedGroup >= 0;
+    }
+
+    // The raw list retains scan order for auto-selection ties. Sorting cards is
+    // deferred until a group is expanded or a sorted action is actually used.
+    sealed class ResultGroup(Guid key) {
+        public Guid Key { get; } = key;
+        public List<DuplicateItem> Items { get; } = new();
+        public long Size { get; private set; }
+        public long Largest { get; private set; }
+        public float MaxSimilarity { get; private set; } = float.NaN;
+        public SortedCards? Cards;
+        public void Add(DuplicateItem item) {
+            Items.Add(item);
+            Size += Math.Max(0L, item.SizeLong);
+            Largest = Math.Max(Largest, item.SizeLong);
+            if (float.IsNaN(MaxSimilarity) || item.Similarity > MaxSimilarity) MaxSimilarity = item.Similarity;
+        }
+    }
+
+    sealed class SortedCards {
+        public string? Sort { get; }
+        public List<DuplicateItem> Items { get; }
+        public TimeSpan Duration { get; }
+        public int Resolution { get; }
+        public decimal BitRate { get; }
+        public float Fps { get; }
+        public long Size { get; }
+
+        public SortedCards(string? sort, List<DuplicateItem> items) {
+            Sort = sort;
+            Items = items;
+            Duration = items.FirstOrDefault(i => i.IsBestDuration)?.Duration ?? TimeSpan.Zero;
+            if (Duration == TimeSpan.Zero) Duration = items.Max(i => i.Duration);
+            Resolution = items.FirstOrDefault(i => i.IsBestFrameSize)?.FrameSizeInt ?? 0;
+            if (Resolution == 0) Resolution = items.Max(i => i.FrameSizeInt);
+            BitRate = items.FirstOrDefault(i => i.IsBestBitRateKbs)?.BitRateKbs ?? 0;
+            Fps = items.FirstOrDefault(i => i.IsBestFps)?.Fps ?? 0;
+            Size = items.FirstOrDefault(i => i.IsBestSize)?.SizeLong ?? 0;
+        }
+    }
+
+    SortedCards GetCards(ResultGroup group) {
+        string? sort = _groupSorts.GetValueOrDefault(group.Key);
+        if (group.Cards == null || group.Cards.Sort != sort)
+            group.Cards = new SortedCards(sort, SortItems(group.Items));
+        return group.Cards;
+    }
+
+    void LoadGroups(long version) {
+        var groups = new Dictionary<Guid, ResultGroup>();
+        var firstByPath = new Dictionary<string, DuplicateItem>(VDF.Core.Utils.PathComparer.ForCurrentPlatform);
+        _sharedPaths.Clear();
+        var rows = Scan.Duplicates;
+        foreach (var item in rows) {
+            if (!groups.TryGetValue(item.GroupId, out var group))
+                groups.Add(item.GroupId, group = new ResultGroup(item.GroupId));
+            group.Add(item);
+            if (firstByPath.TryAdd(item.Path, item)) continue;
+            if (!_sharedPaths.TryGetValue(item.Path, out var shared))
+                _sharedPaths.Add(item.Path, shared = new() { firstByPath[item.Path] });
+            shared.Add(item);
+        }
+        _allGroups = groups.Values.OrderBy(group => group.Key).ToList();
+        _collapsedGroups.RemoveWhere(id => !groups.ContainsKey(id));
+        _hiddenItems.RemoveWhere(path => !firstByPath.ContainsKey(path));
+        foreach (var id in _groupSorts.Keys.Where(id => !groups.ContainsKey(id)).ToArray()) _groupSorts.Remove(id);
+        _hoveredMetrics.Clear();
+        if (_selected.Count != 0 || _menuVisible || _compareVisible) {
+            var current = rows.ToHashSet();
+            _selected.IntersectWith(current);
+            if (_menuGroup?.Any(i => !current.Contains(i)) == true) HideContextMenu();
+            if (_compareItems?.Any(i => !current.Contains(i)) == true) CloseCompare();
+        }
+        _selectedSize = _selected.Sum(i => Math.Max(0L, i.SizeLong));
+        _loadedVersion = version;
+    }
+
+    List<ResultGroup> GetFilteredGroups() {
+        long version = Scan.ResultsVersion;
+        bool changed = _loadedVersion != version;
+        if (!changed && _filteredSearch == _search) return _filteredGroups;
+        Guid? focused = _focusedGroup >= 0 && _focusedGroup < _filteredGroups.Count
+            ? _filteredGroups[_focusedGroup].Key : null;
+        if (changed) LoadGroups(version);
+        if (_filteredSearch != _search) _pageIndex = 0;
+        _filteredSearch = _search;
+
+        if (string.IsNullOrEmpty(_search)) _filteredGroups = _allGroups;
+        else {
+            string pattern = _search;
+            bool wildcard = pattern.IndexOfAny(['*', '?']) >= 0;
+            if (wildcard && !pattern.StartsWith('*')) pattern = "*" + pattern;
+            if (wildcard && !pattern.EndsWith('*')) pattern += "*";
+            bool Matches(DuplicateItem item) => wildcard
+                ? System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, item.Path)
+                : item.Path.Contains(pattern, StringComparison.OrdinalIgnoreCase);
+            _filteredGroups = _allGroups.Where(group => group.Items.Exists(Matches)).ToList();
+        }
+        _totalFiles = 0;
+        _totalSize = _potentialSavings = 0;
+        foreach (var group in _filteredGroups) {
+            _totalFiles += group.Items.Count;
+            _totalSize += group.Size;
+            _potentialSavings += group.Size - group.Largest;
+        }
+        _focusedGroup = focused == null ? -1 : _filteredGroups.FindIndex(group => group.Key == focused);
+        _pageIndex = _focusedGroup >= 0 ? _focusedGroup / GroupsPerPage : Math.Min(_pageIndex, PageCount - 1);
+        return _filteredGroups;
     }
 
     // === CSV Export ===
@@ -760,77 +897,53 @@ else {
     }
 
     // === QoL: Keyboard Navigation ===
-    async Task OnKeyDown(KeyboardEventArgs e) {
-        // Same group list the page renders, so j/k/x/1-9 act on what the user sees.
+    void OnKeyDown(KeyboardEventArgs e) {
         var groups = GetFilteredGroups();
         if (groups.Count == 0) return;
-
-        switch (e.Key) {
-            case "j" or "J":
-                _focusedGroup = Math.Min(_focusedGroup + 1, groups.Count - 1);
-                await JS.InvokeVoidAsync("vdf.scrollToGroup", _focusedGroup);
-                break;
-            case "k" or "K":
-                _focusedGroup = Math.Max(_focusedGroup - 1, 0);
-                await JS.InvokeVoidAsync("vdf.scrollToGroup", _focusedGroup);
-                break;
-            case "x" or "X":
-                if (_focusedGroup >= 0 && _focusedGroup < groups.Count) {
-                    var items = groups[_focusedGroup].ToList();
-                    KeepBest(items);
+        if (e.Key is "j" or "J" or "k" or "K") {
+            int step = e.Key is "j" or "J" ? 1 : -1;
+            _focusedGroup = _focusedGroup < 0 ? PageStart : Math.Clamp(_focusedGroup + step, 0, groups.Count - 1);
+            _pageIndex = _focusedGroup / GroupsPerPage;
+            _scrollPending = true;
+            return;
+        }
+        if (_focusedGroup < 0 || _focusedGroup >= groups.Count) return;
+        if (e.Key is "x" or "X") {
+            KeepBest(GetCards(groups[_focusedGroup]).Items);
+            return;
+        }
+        if (int.TryParse(e.Key, out int number) && number is >= 1 and <= 9) {
+            foreach (var item in GetCards(groups[_focusedGroup]).Items) {
+                if (_hiddenItems.Contains(item.Path)) continue;
+                if (--number == 0) {
+                    ToggleItem(item);
+                    break;
                 }
-                break;
-            case "h" or "H":
-                // Hide/show card — would need card focus tracking, skip for now
-                break;
-            default:
-                if (int.TryParse(e.Key, out int num) && num >= 1 && num <= 9) {
-                    if (_focusedGroup >= 0 && _focusedGroup < groups.Count) {
-                        var items = groups[_focusedGroup].ToList();
-                        if (num <= items.Count)
-                            ToggleItem(items[num - 1]);
-                    }
-                }
-                break;
+            }
         }
     }
 
-    // === Auto-select ===
+    // Auto-selection, inversion and CSV export retain their all-results scope.
     void AutoSelect(AutoSelectMode mode) {
         _autoSelectOpen = false;
-        var all = Scan.Duplicates;
-        var processed = new HashSet<Guid>();
-
-        if (mode == AutoSelectMode.HundredPercentEqual) {
-            foreach (var grp in all.GroupBy(d => d.GroupId)) {
-                var items = grp.ToList();
-                if (items.All(i => i.Similarity >= 100f)) {
-                    for (int i = 1; i < items.Count; i++)
-                        _selected.Add(items[i]);
-                }
+        GetFilteredGroups();
+        foreach (var group in _allGroups) {
+            var items = group.Items;
+            if (mode == AutoSelectMode.HundredPercentEqual) {
+                if (items.All(i => i.Similarity >= 100f)) SelectExceptKeeper(items, items[0]);
+                continue;
             }
-            return;
-        }
-
-        foreach (var first in all) {
-            if (processed.Contains(first.GroupId)) continue;
-            var groupItems = all.Where(d => d.GroupId == first.GroupId).ToList();
-            if (groupItems.Count < 2) { processed.Add(first.GroupId); continue; }
-
-            DuplicateItem keeper = mode switch {
-                AutoSelectMode.LowestQuality => PickHighestQuality(groupItems),
-                AutoSelectMode.SmallestFile  => groupItems.OrderByDescending(d => d.SizeLong).First(),
-                AutoSelectMode.Oldest        => groupItems.OrderByDescending(d => d.DateCreated).First(),
-                AutoSelectMode.Newest        => groupItems.OrderBy(d => d.DateCreated).First(),
-                _                            => groupItems[0]
+            if (items.Count < 2) continue;
+            var keeper = mode switch {
+                AutoSelectMode.LowestQuality => PickHighestQuality(items),
+                AutoSelectMode.SmallestFile => items.MaxBy(d => d.SizeLong)!,
+                AutoSelectMode.Oldest => items.MaxBy(d => d.DateCreated)!,
+                AutoSelectMode.Newest => items.MinBy(d => d.DateCreated)!,
+                _ => items[0]
             };
-
-            foreach (var item in groupItems)
-                if (item.Path != keeper.Path)
-                    _selected.Add(item);
-
-            processed.Add(first.GroupId);
+            SelectExceptKeeper(items, keeper);
         }
+        PreserveAutomaticKeepers();
     }
 
     static readonly VDF.Core.Utils.QualityRanker.Criterion<DuplicateItem>[] WebCriteria = {

@@ -236,14 +236,13 @@ namespace VDF.Core {
 						continue;
 					}
 					entry.compareGray = gray;
-					if (Settings.UsePHashing)
-						entry.comparePHash = pHash.PerceptualHash.ComputePHashFromGray32x32(gray[0]!);
+					entry.comparePHashes = VisualStructureUtils.ComputePHashes(gray);
 				}
 			}
 			if (!snapshotsOk) {
 				AppendVerdict(sb, false, failures, hints, scanInclusionIssues, null);
 				a.compareGray = b.compareGray = null;
-				a.comparePHash = b.comparePHash = null;
+				a.comparePHashes = b.comparePHashes = null;
 				return sb.ToString();
 			}
 
@@ -297,6 +296,7 @@ namespace VDF.Core {
 
 			bool isDuplicate = CheckIfDuplicate(a, null, null, b, out float difference);
 			float similarity = 1f - difference;
+			bool structurePassed = true;
 
 			// Per-frame breakdown for the grayscale path. CheckIfDuplicate exits early
 			// once the accumulated difference exceeds the limit and then reports no
@@ -313,8 +313,12 @@ namespace VDF.Core {
 						sb.AppendLine($"Frame {j + 1}: {FormatSimilarity(1f - frameDiff)}");
 				}
 				similarity = 1f - diffSum / positions.Count;
+				structurePassed = VisualStructureUtils.PassesConfirmation(
+					a.compareGray!, a.comparePHashes, b.compareGray!, b.comparePHashes,
+					out float pHashSimilarity, out float gradientCorrelation);
+				sb.AppendLine($"Structural confirmation: pHash {FormatSimilarity(pHashSimilarity)}, edge correlation {(gradientCorrelation * 100f).ToString("0.0#", inv)}%; requires pHash {FormatSimilarity(VisualStructureUtils.MinimumHighPHashSimilarity)} + edge {(VisualStructureUtils.MinimumHighPHashGradientCorrelation * 100f).ToString("0.#", inv)}%, or pHash {FormatSimilarity(VisualStructureUtils.MinimumCombinedPHashSimilarity)} + edge {(VisualStructureUtils.MinimumCombinedGradientCorrelation * 100f).ToString("0.#", inv)}% — {(structurePassed ? "PASS" : "FAIL")}");
 			}
-			if (usePHash && (a.comparePHash == null || b.comparePHash == null)) {
+			if (usePHash && (a.comparePHashes?[0] == null || b.comparePHashes?[0] == null)) {
 				sb.AppendLine("FAIL — the pHash could not be computed for at least one file; in pHash mode such files never match.");
 				failures.Add("pHash data could not be computed for at least one file.");
 			}
@@ -325,8 +329,8 @@ namespace VDF.Core {
 			bool flipped = false;
 			if (Settings.CompareHorizontallyFlipped) {
 				byte[]?[] flippedGray = CreateFlippedGrayBytes(a);
-				ulong? flippedPHash = usePHash ? pHash.PerceptualHash.ComputePHashFromGray32x32(flippedGray[0]!) : null;
-				if (CheckIfDuplicate(a, flippedGray, flippedPHash, b, out float flippedDifference)) {
+				ulong?[] flippedPHashes = VisualStructureUtils.ComputePHashes(flippedGray);
+				if (CheckIfDuplicate(a, flippedGray, flippedPHashes, b, out float flippedDifference)) {
 					sb.AppendLine($"Horizontally flipped similarity: {FormatSimilarity(1f - flippedDifference)}");
 					if (!isDuplicate || flippedDifference < difference) {
 						isDuplicate = true;
@@ -341,10 +345,18 @@ namespace VDF.Core {
 				sb.AppendLine($"PASS — the files are considered visually similar{(flipped ? " (as a horizontally flipped match)" : "")}.");
 			}
 			else {
-				sb.AppendLine("FAIL — the similarity is below the configured minimum.");
-				failures.Add($"Visual similarity is {FormatSimilarity(similarity)} but at least {Settings.Percent.ToString("0.#", inv)}% is required.");
-				if (!float.IsNaN(similarity) && similarity > 0f)
-					hints.Add($"Lower the minimum similarity below {FormatSimilarity(similarity)} to catch this pair — but beware of false positives at low values.");
+				bool brightnessPassedButStructureFailed = !a.IsImage && !usePHash &&
+					similarity >= Settings.Percent / 100f && !structurePassed;
+				if (brightnessPassedButStructureFailed) {
+					sb.AppendLine("FAIL — average brightness passed, but the frames do not share enough visual structure.");
+					failures.Add("Average brightness passed, but the frames did not share enough visual structure.");
+				}
+				else {
+					sb.AppendLine("FAIL — the similarity is below the configured minimum.");
+					failures.Add($"Visual similarity is {FormatSimilarity(similarity)} but at least {Settings.Percent.ToString("0.#", inv)}% is required.");
+					if (!float.IsNaN(similarity) && similarity > 0f)
+						hints.Add($"Lower the minimum similarity below {FormatSimilarity(similarity)} to catch this pair — but beware of false positives at low values.");
+				}
 				if (usePHash) {
 					// Tell the user whether the grayscale method would have caught the pair.
 					float graySum = 0f;
@@ -386,7 +398,7 @@ namespace VDF.Core {
 			AppendVerdict(sb, detected, failures, hints, scanInclusionIssues, flipped ? "flipped match" : null);
 
 			a.compareGray = b.compareGray = null;
-			a.comparePHash = b.comparePHash = null;
+			a.comparePHashes = b.comparePHashes = null;
 			return sb.ToString();
 		}
 
