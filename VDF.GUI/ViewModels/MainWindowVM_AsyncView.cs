@@ -370,7 +370,7 @@ namespace VDF.GUI.ViewModels {
 			usesOrderedGrouping = prepared.OrderedGrouping;
 		}
 
-		IReadOnlyList<DuplicateItemVM> GetDuplicateRowsByGroup(Guid groupId) => duplicateRowsByGroup.GetRows(groupId);
+		internal IReadOnlyList<DuplicateItemVM> GetDuplicateRowsByGroup(Guid groupId) => duplicateRowsByGroup.GetRows(groupId);
 
 		internal void EnsureGeneralGrouping() {
 			if (indexedResults != null) return;

@@ -15,6 +15,8 @@
 //
 
 using System.Linq;
+using System.Threading;
+using Avalonia.Threading;
 using System.Windows.Input;
 using System.Runtime.InteropServices;
 using Avalonia;
@@ -129,6 +131,10 @@ namespace VDF.GUI.Views {
 		}
 
 		private void MainWindow_Opened(object? sender, EventArgs e) {
+			if (DataContext is MainWindowVM vm)
+				vm.Duplicates.CollectionChanged += (_, _) => ScheduleAiReviews();
+			Activated += (_, _) => _ = LoadAiReviewsAsync();
+			_ = LoadAiReviewsAsync();
 			LoadStartupState();
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) {
 				/*
@@ -421,14 +427,90 @@ namespace VDF.GUI.Views {
 			};
 		}
 
+		AiReviewCatalog? aiReviews;
+		readonly HashSet<DuplicateItemVM> visibleReviewRows = new();
+		CancellationTokenSource? reviewRefresh;
+		bool reviewScheduled;
+		int reviewLoad;
+		DateTime? reviewStamp;
+		string? reviewError;
+
+		async Task LoadAiReviewsAsync() {
+			int version = ++reviewLoad;
+			try {
+				string path = AiReviewCatalog.FilePath;
+				var stamp = File.GetLastWriteTimeUtc(path);
+				if (reviewStamp != stamp) {
+					var catalog = await Task.Run(() => AiReviewCatalog.Read(path));
+					if (version != reviewLoad) return;
+					aiReviews = catalog;
+					reviewStamp = stamp;
+					reviewError = null;
+				}
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException) {
+				if (version != reviewLoad) return;
+				aiReviews = null;
+				reviewStamp = null;
+				reviewError = ex is FileNotFoundException ? null : ex.Message;
+			}
+			ScheduleAiReviews();
+		}
+
+		async void OpenAiReviews_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs args) {
+			await LoadAiReviewsAsync();
+			await new AiReviewWindow(aiReviews?.Records ?? [], reviewError).ShowDialog(this);
+		}
+
+		void ScheduleAiReviews() {
+			if (reviewScheduled || visibleReviewRows.Count == 0) return;
+			reviewScheduled = true;
+			Dispatcher.UIThread.Post(RefreshAiReviews, DispatcherPriority.Background);
+		}
+
+		async void RefreshAiReviews() {
+			reviewScheduled = false;
+			reviewRefresh?.Cancel();
+			reviewRefresh?.Dispose();
+			reviewRefresh = new();
+			var token = reviewRefresh.Token;
+			if (DataContext is not MainWindowVM vm) return;
+			var checks = new Dictionary<AiReview, Task<bool>>();
+			var pending = new List<Task>();
+			foreach (var row in visibleReviewRows) {
+				var pairs = aiReviews?.Find(row.ItemInfo.Path, vm.GetDuplicateRowsByGroup(row.ItemInfo.GroupId));
+				if (pairs == null) row.AiReview = null;
+				else pending.Add(UpdateRow(row, pairs));
+			}
+			try { await Task.WhenAll(pending); }
+			catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+
+			async Task UpdateRow(DuplicateItemVM row, List<AiReview> pairs) {
+				var current = new List<AiReview>();
+				foreach (var pair in pairs) {
+					if (!checks.TryGetValue(pair, out var check))
+						checks[pair] = check = AiReviewCatalog.CheckAsync(pair, token);
+					if (await check) current.Add(pair);
+					token.ThrowIfCancellationRequested();
+				}
+				if (visibleReviewRows.Contains(row))
+					row.AiReview = AiReviewCatalog.Describe(row.ItemInfo.Path, current, pairs.Count);
+			}
+		}
+
 		void OnLoadingRow(object? sender, DataGridRowEventArgs e) {
-			if (SettingsFile.Instance.ShowThumbnailColumn && e.Row.DataContext is DuplicateItemVM item)
-				item.BeginVisibleThumbnailLoad();
+			if (e.Row.DataContext is not DuplicateItemVM item) return;
+			if (SettingsFile.Instance.ShowThumbnailColumn) item.BeginVisibleThumbnailLoad();
+			visibleReviewRows.Add(item);
+			ScheduleAiReviews();
 		}
 
 		void OnUnloadingRow(object? sender, DataGridRowEventArgs e) {
-			if (e.Row.DataContext is DuplicateItemVM item)
+			if (e.Row.DataContext is DuplicateItemVM item) {
+				visibleReviewRows.Remove(item);
+				item.AiReview = null;
 				item.CancelVisibleThumbnailLoad();
+			}
 		}
 
 		void OnMetricPointerEntered(object? sender, PointerEventArgs e) {

@@ -1,0 +1,37 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:app="clr-namespace:VDF.GUI"
+        xmlns:data="clr-namespace:VDF.GUI.Data"
+        x:Class="VDF.GUI.Views.AiReviewWindow"
+        Title="{Binding Source={x:Static app:App.Lang}, Path=[AiReview.Title]}"
+        Width="940" Height="650" MinWidth="620" MinHeight="440" WindowStartupLocation="CenterOwner">
+    <Grid Margin="18" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="12">
+        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+            <TextBox x:Name="Search" PlaceholderText="{Binding Source={x:Static app:App.Lang}, Path=[AiReview.Search]}" />
+            <ComboBox Grid.Column="1" x:Name="Verdicts" MinWidth="136" />
+            <TextBlock Grid.Column="2" x:Name="Count" VerticalAlignment="Center" />
+        </Grid>
+        <DataGrid Grid.Row="1" x:Name="Pairs" IsReadOnly="True" AutoGenerateColumns="False"
+                  CanUserResizeColumns="True" SelectionMode="Single" GridLinesVisibility="Horizontal">
+            <DataGrid.Columns>
+                <DataGridTextColumn x:DataType="data:AiReview" Header="#" Width="72" Binding="{Binding Id}" />
+                <DataGridTextColumn x:DataType="data:AiReview" Width="150" Binding="{Binding Label}"
+                    Header="{Binding Source={x:Static app:App.Lang}, Path=[AiReview.Title]}" />
+                <DataGridTextColumn x:DataType="data:AiReview" Header="A" Width="*" Binding="{Binding NameA}" />
+                <DataGridTextColumn x:DataType="data:AiReview" Header="B" Width="*" Binding="{Binding NameB}" />
+            </DataGrid.Columns>
+        </DataGrid>
+        <ScrollViewer Grid.Row="2" MaxHeight="175" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Spacing="5">
+                <SelectableTextBlock x:Name="Conclusion" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <SelectableTextBlock x:Name="Explanation" TextWrapping="Wrap" />
+                <SelectableTextBlock x:Name="Paths" TextWrapping="Wrap" FontSize="12" Opacity="0.85" />
+            </StackPanel>
+        </ScrollViewer>
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto">
+            <TextBlock x:Name="Identity" VerticalAlignment="Center" TextWrapping="Wrap" />
+            <Button Grid.Column="1" Content="{Binding Source={x:Static app:App.Lang}, Path=[Dialog.Close]}"
+                    IsCancel="True" Click="Close_Click" />
+        </Grid>
+    </Grid>
+</Window>

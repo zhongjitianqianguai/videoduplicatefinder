@@ -31,6 +31,8 @@ using VDF.GUI.Utils;
 
 namespace VDF.GUI.ViewModels {
 
+	public sealed record AiReviewBadge(string Text, string Details, IBrush Color);
+
 	[DebuggerDisplay("{ItemInfo.Path,nq} - {ItemInfo.GroupId}")]
 	public sealed class DuplicateItemVM : ReactiveObject, IJsonOnDeserialized {
 		// Decoding on the UI thread makes every newly realized row block wheel input.
@@ -172,6 +174,13 @@ namespace VDF.GUI.ViewModels {
 			this.RaisePropertyChanged(nameof(AiUpscaleDisplay));
 			this.RaisePropertyChanged(nameof(AiUpscaleForeground));
 			this.RaisePropertyChanged(nameof(AiUpscaleToolTip));
+		}
+
+		AiReviewBadge? aiReview;
+		[JsonIgnore]
+		public AiReviewBadge? AiReview {
+			get => aiReview;
+			internal set => this.RaiseAndSetIfChanged(ref aiReview, value);
 		}
 
 		[JsonIgnore]
