@@ -1525,6 +1525,12 @@ namespace VDF.Core {
 			var images = new ComparisonCandidates();
 			var videos = new ComparisonCandidates();
 			var changed = incrementalScanActive ? new bool[scanList.Count] : null;
+			// Duration tolerance is independent of the candidate pair. Precompute it once
+			// per row instead of re-evaluating the settings for every dense video pair.
+			// The comparison phase treats settings as a snapshot, just like the existing
+			// candidate buckets and thumbnail snapshots built above.
+			var durationSeconds = new double[scanList.Count];
+			var durationTolerances = new double[scanList.Count];
 			// A blacklist match requires both endpoints. Mark possible endpoints
 			// with a bounded hash table. Collisions only add exact checks. The
 			// implicit retain-both rule needs just one marked path.
@@ -1552,6 +1558,10 @@ namespace VDF.Core {
 					exclusions[entry.compareIndex] |= retentionVariant;
 				bool isChanged = changed != null && lastIncrementalPaths.Contains(entry.Path);
 				if (changed != null) changed[entry.compareIndex] = isChanged;
+				durationSeconds[entry.compareIndex] = entry.IsImage ? 0d : entry.mediaInfo!.Duration.TotalSeconds;
+				durationTolerances[entry.compareIndex] = entry.IsImage
+					? 0d
+					: Settings.GetDurationToleranceSeconds(durationSeconds[entry.compareIndex]);
 				(entry.IsImage ? images : videos).Add(entry, isChanged);
 			}
 
@@ -1639,8 +1649,8 @@ namespace VDF.Core {
 				bool changedOnly = changed != null && !changed[entry.compareIndex];
 				byte entryMask = exclusions[entry.compareIndex];
 				bool image = entry.IsImage;
-				double seconds = image ? 0 : entry.mediaInfo!.Duration.TotalSeconds;
-				double tolerance = image ? 0 : Settings.GetDurationToleranceSeconds(seconds);
+				double seconds = durationSeconds[entry.compareIndex];
+				double tolerance = image ? 0 : durationTolerances[entry.compareIndex];
 				byte[]?[]? flippedGray = null;
 				ulong?[]? flippedHashes = null;
 				int visited = 0;
@@ -1668,8 +1678,8 @@ namespace VDF.Core {
 						if (NewlyExcluded(other.Folder)) continue;
 
 						if (!image) {
-							double otherSeconds = other.mediaInfo!.Duration.TotalSeconds;
-							double allowed = Math.Min(tolerance, Settings.GetDurationToleranceSeconds(otherSeconds));
+							double otherSeconds = durationSeconds[other.compareIndex];
+							double allowed = Math.Min(tolerance, durationTolerances[other.compareIndex]);
 							if (Math.Abs(seconds - otherSeconds) > allowed) continue;
 						}
 						if (Settings.FolderMatchMode == FolderMatchMode.SameFolderOnly &&
@@ -2125,6 +2135,8 @@ namespace VDF.Core {
 
 		internal sealed class SimilarityGraph : IDisposable {
 			readonly ulong[]? bits;
+			readonly FileStream? mappedFile;
+			readonly System.IO.MemoryMappedFiles.MemoryMappedFile? memoryMap;
 			readonly System.IO.MemoryMappedFiles.MemoryMappedViewAccessor? mapped;
 			readonly int[] degrees;
 			internal bool UsesDisk => mapped != null;
@@ -2138,15 +2150,34 @@ namespace VDF.Core {
 				}
 				// A temporary file backs the same exact graph for exceptional groups.
 				// Mapping the whole file avoids reserving this many bytes of GC heap.
-				using var file = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
-					FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
-				using var mapping = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
-					file, null, words * sizeof(ulong), System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite,
-					HandleInheritability.None, leaveOpen: true);
-				mapped = mapping.CreateViewAccessor();
+				FileStream? file = null;
+				System.IO.MemoryMappedFiles.MemoryMappedFile? mapping = null;
+				System.IO.MemoryMappedFiles.MemoryMappedViewAccessor? view = null;
+				try {
+					file = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+						FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+					file.SetLength(checked(words * sizeof(ulong)));
+					mapping = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+						file, null, words * sizeof(ulong), System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite,
+						HandleInheritability.None, leaveOpen: true);
+					view = mapping.CreateViewAccessor();
+					mappedFile = file;
+					memoryMap = mapping;
+					mapped = view;
+				}
+				catch {
+					view?.Dispose();
+					mapping?.Dispose();
+					file?.Dispose();
+					throw;
+				}
 			}
 
-			public void Dispose() => mapped?.Dispose();
+			public void Dispose() {
+				mapped?.Dispose();
+				memoryMap?.Dispose();
+				mappedFile?.Dispose();
+			}
 
 			static long Edge(int a, int b) {
 				if (a < b) (a, b) = (b, a);

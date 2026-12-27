@@ -36,6 +36,20 @@ internal sealed class ThumbnailCache(SemaphoreSlim decoders, int maxEntries, lon
 	long bytes;
 	internal ConcurrentDictionary<string, byte[]> Frames { get; } = new();
 
+	// An idle cache can hold large full-size frames even while only HQ cards
+	// are requested. Trim each cache separately, without taking both locks.
+	internal static void TrimUnderPressure(ThumbnailCache hq, ThumbnailCache full) {
+		hq.TrimColdFrames();
+		full.TrimColdFrames();
+	}
+
+	void TrimColdFrames() {
+		lock (gate) {
+			while (bytes > maxBytes / 4 && recent.Last is { } oldest)
+				Evict(oldest);
+		}
+	}
+
 	internal void Clear() {
 		lock (gate) {
 			Frames.Clear();

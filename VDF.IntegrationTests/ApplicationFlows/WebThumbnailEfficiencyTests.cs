@@ -75,6 +75,25 @@ public sealed class WebThumbnailEfficiencyTests {
 	}
 
 	[Fact]
+	public async Task PressureTrimsBothCachesAndPreservesNormalCapacityAndLruOrder() {
+		using var decoders = new SemaphoreSlim(1);
+		var hq = new ThumbnailCache(decoders, 4, 16);
+		var full = new ThumbnailCache(decoders, 4, 16);
+		foreach (var cache in new[] { hq, full }) {
+			await cache.GetAsync("hot", _ => new byte[4], default);
+			await cache.GetAsync("cold", _ => new byte[12], default);
+			Assert.Equal(2, cache.Frames.Count);
+			await cache.GetAsync("hot", _ => throw new Exception("Unexpected decode"), default);
+		}
+		ThumbnailCache.TrimUnderPressure(hq, full);
+		foreach (var cache in new[] { hq, full }) {
+			Assert.Equal("hot", Assert.Single(cache.Frames).Key);
+			await cache.GetAsync("new", _ => new byte[12], default);
+			Assert.Equal(2, cache.Frames.Count);
+		}
+	}
+
+	[Fact]
 	public async Task BatchMove_UpdatesSnapshotAndLookupForOverlappingRowsWithoutDroppingFailures() {
 		var root = Directory.CreateTempSubdirectory("vdf-web-batch-");
 		try {

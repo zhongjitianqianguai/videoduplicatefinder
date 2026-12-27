@@ -122,6 +122,8 @@ app.MapGet("/thumbnail/hq", async (HttpContext ctx, ScanService scan) => {
 
 	string cacheKey = $"{path}|{position.TotalSeconds:F2}|{width}|{quality}";
 
+	if (ThumbnailCache.HighMemoryLoad())
+		ThumbnailCache.TrimUnderPressure(scan.HqThumbnails, scan.FullThumbnails);
 	var jpeg = await scan.HqThumbnails.GetAsync(cacheKey,
 		token => ReferenceEquals(scan.FindResult(path), item) ? ScanEngine.ExtractThumbnailJpeg(path, position, width, quality, token) : null,
 		ctx.RequestAborted, path);
@@ -148,6 +150,8 @@ app.MapGet("/thumbnail/full", async (HttpContext ctx, ScanService scan) => {
 
 	string cacheKey = $"{path}|{position.TotalSeconds:F2}|full";
 
+	if (ThumbnailCache.HighMemoryLoad())
+		ThumbnailCache.TrimUnderPressure(scan.HqThumbnails, scan.FullThumbnails);
 	var jpeg = await scan.FullThumbnails.GetAsync(cacheKey,
 		token => ReferenceEquals(scan.FindResult(path), item) ? ScanEngine.ExtractThumbnailJpeg(path, position, 0, 0, token) : null,
 		ctx.RequestAborted, path);
@@ -161,7 +165,7 @@ app.MapGet("/thumbnail/full", async (HttpContext ctx, ScanService scan) => {
 
 // CSV export of the current results — same column layout as the GUI export,
 // minus the GUI-only Checked column.
-app.MapGet("/export/csv", (ScanService scan) => {
+app.MapGet("/export/csv", async (HttpContext ctx, ScanService scan) => {
 	static string Escape(string? s) {
 		s ??= string.Empty;
 		return s.Contains(',') || s.Contains('"') || s.Contains('\n') || s.Contains('\r')
@@ -169,12 +173,16 @@ app.MapGet("/export/csv", (ScanService scan) => {
 			: s;
 	}
 	var inv = System.Globalization.CultureInfo.InvariantCulture;
-	var sb = new System.Text.StringBuilder();
-	sb.AppendLine("GroupId,Path,SizeBytes,Duration,Resolution,Fps,BitrateKbs,AudioFormat,AudioSampleRate,Similarity,DateCreated,IsImage");
+	ctx.Response.ContentType = "text/csv; charset=utf-8";
+	ctx.Response.Headers.ContentDisposition = "attachment; filename=\"vdf-results.csv\"";
+	await using var writer = new StreamWriter(ctx.Response.Body, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true),
+		16 * 1024, leaveOpen: true);
+	await writer.WriteLineAsync("GroupId,Path,SizeBytes,Duration,Resolution,Fps,BitrateKbs,AudioFormat,AudioSampleRate,Similarity,DateCreated,IsImage");
 	// Keep group members on adjacent rows regardless of list order.
-	foreach (var group in scan.Duplicates.GroupBy(i => i.GroupId))
-		foreach (var item in group)
-			sb.AppendLine(string.Join(',',
+	foreach (var group in scan.Duplicates.GroupBy(i => i.GroupId)) {
+		foreach (var item in group) {
+			ctx.RequestAborted.ThrowIfCancellationRequested();
+			await writer.WriteLineAsync(string.Join(',',
 				item.GroupId.ToString(),
 				Escape(item.Path),
 				item.SizeLong.ToString(inv),
@@ -187,10 +195,8 @@ app.MapGet("/export/csv", (ScanService scan) => {
 				item.Similarity.ToString(inv),
 				item.DateCreated.ToString("yyyy-MM-dd HH:mm:ss", inv),
 				item.IsImage.ToString()));
-	// UTF-8 BOM so Excel detects the encoding.
-	var utf8 = System.Text.Encoding.UTF8;
-	byte[] bytes = [.. utf8.GetPreamble(), .. utf8.GetBytes(sb.ToString())];
-	return Microsoft.AspNetCore.Http.Results.File(bytes, "text/csv", "vdf-results.csv");
+		}
+	}
 });
 
 app.MapRazorComponents<VDF.Web.Components.App>()

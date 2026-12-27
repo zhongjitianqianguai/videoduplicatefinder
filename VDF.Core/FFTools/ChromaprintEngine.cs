@@ -16,6 +16,7 @@
 
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using VDF.Core.Chromaprint;
 using VDF.Core.Chromaprint.Pipeline;
 using VDF.Core.FFTools.FFmpegNative;
@@ -124,7 +125,7 @@ namespace VDF.Core.FFTools {
 			psi.ArgumentList.Add("pipe:1");
 
 			using var process = new Process { StartInfo = psi };
-			string errOutput = string.Empty;
+			var errOutput = new StringBuilder();
 
 			try {
 				var sw = extendedLogging ? Stopwatch.StartNew() : null;
@@ -133,7 +134,7 @@ namespace VDF.Core.FFTools {
 				if (extendedLogging) {
 					process.ErrorDataReceived += (_, e) => {
 						if (e.Data?.Length > 0)
-							errOutput += Environment.NewLine + e.Data;
+							errOutput.Append(Environment.NewLine).Append(e.Data);
 					};
 					process.BeginErrorReadLine();
 				}
@@ -146,6 +147,8 @@ namespace VDF.Core.FFTools {
 
 				var stream = process.StandardOutput.BaseStream;
 				var buf = new byte[ReadBufferSize];
+				// A timeout or cancellation ends extraction, so all reads can share one source.
+				using var readCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
 				int totalBytes = 0;
 				// Carry buffer for an odd trailing byte from the previous read
 				// (PCM samples are 2 bytes each, reads may return odd byte counts)
@@ -153,7 +156,7 @@ namespace VDF.Core.FFTools {
 				bool hasLeftover = false;
 
 				while (true) {
-					int bytesRead = ReadChunkWithTimeout(stream, buf, ct,
+					int bytesRead = ReadChunkWithTimeout(stream, buf, readCancellation, ct,
 						TimeSpan.FromMilliseconds(TimeoutMs));
 					if (bytesRead <= 0) break;
 
@@ -223,12 +226,18 @@ namespace VDF.Core.FFTools {
 			}
 		}
 
-		internal static int ReadChunkWithTimeout(Stream stream, byte[] buffer, CancellationToken ct, TimeSpan timeout) =>
-			ReadChunkWithTimeoutAsync(stream, buffer, ct, timeout).GetAwaiter().GetResult();
-
-		static async Task<int> ReadChunkWithTimeoutAsync(Stream stream, byte[] buffer, CancellationToken ct, TimeSpan timeout) {
-			ct.ThrowIfCancellationRequested();
+		internal static int ReadChunkWithTimeout(Stream stream, byte[] buffer, CancellationToken ct, TimeSpan timeout) {
 			using var readCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+			return ReadChunkWithTimeout(stream, buffer, readCancellation, ct, timeout);
+		}
+
+		static int ReadChunkWithTimeout(Stream stream, byte[] buffer, CancellationTokenSource readCancellation,
+			CancellationToken ct, TimeSpan timeout) =>
+			ReadChunkWithTimeoutAsync(stream, buffer, readCancellation, ct, timeout).GetAwaiter().GetResult();
+
+		static async Task<int> ReadChunkWithTimeoutAsync(Stream stream, byte[] buffer,
+			CancellationTokenSource readCancellation, CancellationToken ct, TimeSpan timeout) {
+			ct.ThrowIfCancellationRequested();
 			Task<int> readTask = stream.ReadAsync(buffer.AsMemory(), readCancellation.Token).AsTask();
 			try {
 				return await readTask.WaitAsync(timeout, ct).ConfigureAwait(false);

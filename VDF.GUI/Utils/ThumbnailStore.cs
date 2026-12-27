@@ -197,11 +197,14 @@ namespace VDF.GUI.Utils {
 					lock (_gate) {
 						token.ThrowIfCancellationRequested();
 						if (TryGetReadableEntry(key, out offset, out length)) return (offset, length);
-						long off = _baseLength + _fs.Seek(0, SeekOrigin.End);
+						// A seek flushes earlier buffered appends. Reposition only after
+						// opening a nonempty pack or reading it for an export.
+						long end = _fs.Length;
+						if (_fs.Position != end) _fs.Position = end;
+						long off = checked(_baseLength + end);
 						int len = checked((int)data.Length);
 						if (len == 0) return (off, 0);
 						_fs.Write(data.GetBuffer(), 0, len);
-						_fs.Flush();
 						if (_diskDirectory != null) _diskDirectory.AddSessionEntry(key, off, len);
 						else _idx[key] = (off, len);
 						_indexDirty = true;
@@ -256,6 +259,8 @@ namespace VDF.GUI.Utils {
 					if (offset < 0 || length <= 0 || length > _baseLength - offset) return null;
 					return new StreamSlice(_package, _baseOffset + offset, length, leaveOpen: true);
 				}
+				// The independent reader cannot see bytes buffered by the writer.
+				_fs.Flush();
 				var rfs = new FileStream(_packPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024, useAsync: false);
 				// This FileStream belongs exclusively to the returned slice. Keeping it open
 				// leaked one file handle for every thumbnail decoded while scrolling.
@@ -267,6 +272,7 @@ namespace VDF.GUI.Utils {
 		void FlushIndex(CancellationToken token) {
 			lock (_gate) {
 				if (!_indexDirty && File.Exists(_idxPath)) return;
+				_fs.Flush();
 				string temp = _idxPath + ".tmp";
 				try {
 					using (var output = File.Create(temp)) {

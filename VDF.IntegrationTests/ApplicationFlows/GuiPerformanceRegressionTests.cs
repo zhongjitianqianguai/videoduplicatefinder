@@ -97,6 +97,33 @@ public sealed class GuiPerformanceRegressionTests : IDisposable {
 	}
 
 	[Fact]
+	public void PathSearchIncludesEachRetainedGroupOnceWhenPathsRepeat() {
+		string package = Path.Combine(directory, "search.zip");
+		var a = Guid.NewGuid();
+		var b = Guid.NewGuid();
+		using (var zip = ZipFile.Open(package, ZipArchiveMode.Create))
+		using (var output = zip.CreateEntry("scan.json", CompressionLevel.NoCompression).Open())
+			JsonSerializer.Serialize(output, new ScanResultsEnvelope {
+				Items = [Row(a, "hit-a"), Row(a, "hit-b"), Row(b, "hit-a"), Row(b, "other")]
+			}, GuiJsonFieldsContext.Default.ScanResultsEnvelope);
+		using var index = DiskResultIndex.OpenOrBuild(package, package + ".sqlite", "policy", (rows, _) => rows, default);
+		var query = new DiskResultQuery("hit-?", FileTypeFilter.All, null, null, false, DiskResultSort.Original, false);
+		var checks = new Dictionary<long, bool>();
+		index.PrepareQuery(query, checks, default);
+		var hits = index.ReadPage(0, default);
+		Assert.Equal(2, hits.TotalGroups);
+		Assert.Equal(4, hits.Rows.Count);
+		index.PrepareQuery(query with { PathNeedle = "other" }, checks, default);
+		Assert.Equal(1, index.ReadPage(0, default).TotalGroups);
+		index.AddPrunedPaths([]);
+		index.ApplyPrunedPaths(default, [hits.Rows.Single(r => r.ItemInfo.GroupId == b && r.ItemInfo.Path == "hit-a").IndexedResultId]);
+		index.PrepareQuery(query, checks, default);
+		var remaining = index.ReadPage(0, default);
+		Assert.Equal(1, remaining.TotalGroups);
+		Assert.All(remaining.Rows, row => Assert.Equal(a, row.ItemInfo.GroupId));
+	}
+
+	[Fact]
 	public void F08_IndexedChecksSurvivePageChangesAndUndoWithoutPinningViewModels() {
 		string package = Path.Combine(directory, "scan.zip");
 		var rows = new List<DuplicateItemVM>();

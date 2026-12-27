@@ -204,6 +204,22 @@ public sealed class ComparisonPipelineTests : IDisposable {
 		Assert.Equal(new[] { edge.Path, source.Path }, engine.Duplicates.Select(d => d.Path).Order().ToArray());
 	}
 
+	[Fact]
+	public void DurationTolerance_IsAppliedPerVideoAtComparisonSnapshot() {
+		var frame = Enumerable.Repeat((byte)96, 1024).ToArray();
+		var source = Add("tolerance-source.mp4", frame, 100);
+		var near = Add("tolerance-near.mp4", frame, 104);
+		Add("tolerance-far.mp4", frame, 112);
+		engine.Settings.PercentDurationDifference = 1;
+		engine.Settings.DurationDifferenceMinSeconds = 5;
+		engine.Settings.DurationDifferenceMaxSeconds = 10;
+
+		engine.ScanForDuplicates();
+
+		Assert.Equal(new[] { near.Path, source.Path },
+			engine.Duplicates.Select(d => d.Path).Order().ToArray());
+	}
+
 	[Theory]
 	[InlineData(false)]
 	[InlineData(true)]

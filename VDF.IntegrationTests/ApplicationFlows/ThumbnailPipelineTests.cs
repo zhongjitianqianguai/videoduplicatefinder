@@ -26,6 +26,24 @@ public sealed class ThumbnailPipelineTests : IDisposable {
 	public void Dispose() => Directory.Delete(directory, true);
 
 	[Fact]
+	public void SmallAppendsAreVisibleToReadersAndPublishedBeforeTheirIndex() {
+		var pack = ThumbPack.Open(directory);
+		try {
+			for (int i = 0; i < 20; i++)
+				Assert.Equal(((long)i, 1), pack.AppendIfMissing(i.ToString(), output => output.WriteByte((byte)i)));
+			using (var last = pack.OpenKey("19"))
+				Assert.Equal(19, last!.ReadByte());
+			pack.AppendIfMissing("extra", output => output.WriteByte(20));
+			pack.FlushIndex();
+			using var file = new FileStream(Path.Combine(directory, "thumbs.pack"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+			Assert.Equal(21, file.Length);
+			file.Position = 20;
+			Assert.Equal(20, file.ReadByte());
+		}
+		finally { pack.Dispose(); }
+	}
+
+	[Fact]
 	public void F13_RamKeysAreUniqueAcrossProvidersWhilePersistedKeysStayStable() {
 		var first = ThumbPack.Open(directory);
 		var key = first.BitmapKey("same-path-width");

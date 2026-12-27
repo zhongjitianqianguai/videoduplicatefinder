@@ -1066,7 +1066,7 @@ namespace VDF.Core.FFTools {
 						$"exit={process.ExitCode}, bytes={output.Length}/{expectedBytes}. {stderr}");
 					return null;
 				}
-				return output.ToArray();
+				return GetExactOutput(output, expectedBytes);
 			}
 			catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
 				Logger.Instance.Info($"AI-upscale frame extraction timed out for '{filePath}' at {position}.");
@@ -1087,6 +1087,18 @@ namespace VDF.Core.FFTools {
 				Logger.Instance.Info($"AI-upscale frame extraction failed for '{filePath}' at {position}: {e.Message}");
 				return null;
 			}
+		}
+
+		// MemoryStream(int) exposes its exact initial buffer. The fixed-size frame
+		// paths already validate the byte count, so return that buffer directly when
+		// FFmpeg produced exactly the requested payload. This avoids a second large
+		// allocation and copy for multi-frame AI/deep-review extraction. Keep the
+		// ToArray fallback for streams that expanded or are not exposable.
+		static byte[] GetExactOutput(MemoryStream output, int expectedBytes) {
+			if (output.Length == expectedBytes && output.TryGetBuffer(out ArraySegment<byte> segment) &&
+				segment.Offset == 0 && segment.Array is { Length: var length } && length == expectedBytes)
+				return segment.Array;
+			return output.ToArray();
 		}
 
 		/// <summary>
@@ -1185,7 +1197,7 @@ namespace VDF.Core.FFTools {
 						$"exit={process.ExitCode}, bytes={output.Length}/{expectedBytes}. {stderr}");
 					return null;
 				}
-				byte[] bytes = output.ToArray();
+				byte[] bytes = GetExactOutput(output, expectedBytes);
 				var frames = new List<byte[]>(positions.Count);
 				for (int index = 0; index < positions.Count; index++) {
 					var frame = new byte[frameBytes];
@@ -1265,7 +1277,7 @@ namespace VDF.Core.FFTools {
 					return await ExtractBgraFramesSerialAsync(
 						filePath, positions, width, height, cancellationToken);
 				}
-				byte[] bytes = output.ToArray();
+				byte[] bytes = GetExactOutput(output, expectedBytes);
 				var frames = new List<byte[]>(positions.Count);
 				for (int index = 0; index < positions.Count; index++) {
 					var frame = new byte[frameBytes];
@@ -1331,7 +1343,7 @@ namespace VDF.Core.FFTools {
 							$"at {position}: exit={process.ExitCode}, bytes={output.Length}/{frameBytes}. {stderr}");
 						return null;
 					}
-					frames.Add(output.ToArray());
+					frames.Add(GetExactOutput(output, frameBytes));
 				}
 				catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
 					try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }

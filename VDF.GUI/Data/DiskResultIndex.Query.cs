@@ -250,18 +250,24 @@ namespace VDF.GUI.Data {
 				""");
 
 			if (query.PathNeedle.Length != 0) {
-				Connection.CreateFunction<string, string, bool>("vdf_path_matches", MainWindowVM.PathMatchesFilter, isDeterministic: true);
+				// The covering index places identical paths next to each other.
+				// Only retain the last match and let the target primary key deduplicate groups.
+				string needle = query.PathNeedle;
+				string? previousPath = null;
+				bool matched = false;
+				Connection.CreateFunction<string, bool>("vdf_path_matches", path => {
+					if (path != previousPath) {
+						matched = MainWindowVM.PathMatchesFilter(path, needle);
+						previousPath = path;
+					}
+					return matched;
+				}, isDeterministic: true);
 				using var paths = Connection.CreateCommand();
-				// Match each distinct path once, then include every group containing it.
-				paths.CommandText = """
+				paths.CommandText = $"""
 					INSERT OR IGNORE INTO result_path_hits
-					SELECT r.group_id FROM (
-						SELECT DISTINCT path FROM rows
-					) AS p JOIN rows AS r ON r.path = p.path
-					WHERE vdf_path_matches(p.path, $needle)
+					SELECT r.group_id FROM rows AS r INDEXED BY rows_path_group_id
+					WHERE vdf_path_matches(r.path) AND ({RetainedRowTest})
 					""";
-				paths.CommandText += $" AND ({RetainedRowTest})";
-				paths.Parameters.AddWithValue("$needle", query.PathNeedle);
 				paths.ExecuteNonQuery();
 			}
 			if (checkedEdits.Count != 0 && (query.OnlyCheckedGroups || query.Sort == DiskResultSort.CheckedGroups)) {
