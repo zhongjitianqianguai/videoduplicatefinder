@@ -167,6 +167,14 @@ public sealed class VideoBatchTests(FfmpegFixture fixture) {
 			var jpeg = FfmpegEngine.TryVideoBatch(file, times, false, 100, default);
 			Assert.NotNull(gray);
 			Assert.NotNull(jpeg);
+			// Encoder scheduling used to make the last one-frame segment
+			// intermittently fail with "Invalid pts (0) <= last (0)".
+			for (int repeat = 0; repeat < 6; repeat++) {
+				var repeated = FfmpegEngine.TryVideoBatch(file, times, false, 100, default);
+				Assert.NotNull(repeated);
+				Assert.Equal(jpeg.Length, repeated.Length);
+				for (int i = 0; i < times.Length; i++) Assert.Equal(jpeg[i], repeated[i]);
+			}
 			Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, samples, limit, false));
 			for (int i = 0; i < times.Length; i++) {
 				var expected = FfmpegEngine.GetThumbnail(new FfmpegSettings { File = file, Position = times[i], GrayScale = 1 }, false);

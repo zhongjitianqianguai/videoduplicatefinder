@@ -14,8 +14,11 @@
 // */
 //
 
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
+using System.Linq;
 using System.Text.Json;
 using MemoryPack;
 
@@ -202,12 +205,12 @@ namespace VDF.Core.Utils {
 			return true;
 		}
 
-		static unsafe DatabaseWrapper ReadDatabase(FileStream file, bool modern) {
+		internal static unsafe DatabaseWrapper ReadDatabase(FileStream file, bool modern, int mappedBlockSize = int.MaxValue) {
 			long offset = modern ? FormatMagic.Length : 0;
 			long length = file.Length - offset;
 			if (length == 0)
 				throw new InvalidDataException("Missing database payload.");
-			if (length <= int.MaxValue) {
+			if (length <= int.MaxValue || modern && Environment.Is64BitProcess) {
 				try {
 					using var mapping = MemoryMappedFile.CreateFromFile(file, null, 0,
 						MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);
@@ -215,6 +218,8 @@ namespace VDF.Core.Utils {
 					byte* pointer = null;
 					view.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
 					try {
+						if (modern && length > mappedBlockSize)
+							return ReadSegmentedDatabase(pointer + view.PointerOffset, length, mappedBlockSize);
 						var data = new ReadOnlySpan<byte>(pointer + view.PointerOffset, (int)length);
 						return modern
 							? MemoryPackSerializer.Deserialize<DatabaseWrapper>(data) ?? new DatabaseWrapper()
@@ -234,6 +239,39 @@ namespace VDF.Core.Utils {
 			return LegacyDatabaseReader.Read(raw);
 		}
 
+		// Span lengths are Int32. Keep large current-format databases memory
+		// mapped as well, rather than buffering the entire file on the managed heap.
+		// The map and acquired pointer belong to ReadDatabase for the duration of
+		// this synchronous call. FileEntry contains no slices into the input.
+		static unsafe DatabaseWrapper ReadSegmentedDatabase(byte* start, long length, int block) {
+			if (block <= 0 || length <= 0) throw new InvalidDataException("Invalid database extent.");
+			var head = new MappedSegment(start, (int)Math.Min(block, length), null);
+			var tail = head;
+			for (long pos = block; pos < length; pos += block)
+				tail = new MappedSegment(start + pos, (int)Math.Min(block, length - pos), tail);
+			var sequence = new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length);
+			return MemoryPackSerializer.Deserialize<DatabaseWrapper>(sequence) ?? new DatabaseWrapper();
+		}
+
+		sealed class MappedSegment : ReadOnlySequenceSegment<byte> {
+			internal unsafe MappedSegment(byte* start, int length, MappedSegment? previous) {
+				Memory = new BorrowedMapping(start, length).Memory;
+				if (previous == null) return;
+				RunningIndex = previous.RunningIndex + previous.Memory.Length;
+				previous.Next = this;
+			}
+		}
+
+		unsafe sealed class BorrowedMapping(byte* start, int length) : MemoryManager<byte> {
+			public override Span<byte> GetSpan() => new(start, length);
+			public override MemoryHandle Pin(int elementIndex = 0) {
+				if ((uint)elementIndex > (uint)length) throw new ArgumentOutOfRangeException(nameof(elementIndex));
+				return new MemoryHandle(start + elementIndex);
+			}
+			public override void Unpin() { }
+			protected override void Dispose(bool disposing) { }
+		}
+
 		/// <summary>
 		/// One-time migration: image gray bytes/pHashes produced by the old ImageSharp
 		/// pipeline are not comparable with the FFmpeg pipeline (different luma weights
@@ -248,7 +286,7 @@ namespace VDF.Core.Utils {
 			foreach (FileEntry entry in DbWrapper.Entries) {
 				if (!entry.IsImage)
 					continue;
-				if (entry.grayBytes.Count > 0 || entry.PHashes.Count > 0 || entry.Flags.Has(EntryFlags.TooDark)) {
+				if (entry.FrameCount > 0 || entry.HashCount > 0 || entry.Flags.Has(EntryFlags.TooDark)) {
 					entry.grayBytes.Clear();
 					entry.PHashes.Clear();
 					entry.Flags.Set(EntryFlags.TooDark, false);
@@ -297,7 +335,7 @@ namespace VDF.Core.Utils {
 				if (!filter.MatchesFile(entry.Path)) return false;
 				if (entry.Flags.Has(EntryFlags.ManuallyExcluded)) {
 					// Keep the user's explicit decision even if the folder is later included again.
-					if (entry.grayBytes.Count == 0 && entry.PHashes.Count == 0 && entry.mediaInfo == null && entry.AudioFingerprint == null)
+					if (entry.FrameCount == 0 && entry.HashCount == 0 && entry.mediaInfo == null && entry.AudioFingerprint == null)
 						return false;
 					entry.grayBytes.Clear();
 					entry.PHashes.Clear();
@@ -314,7 +352,7 @@ namespace VDF.Core.Utils {
 			try {
 				using (var output = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
 					output.Write(FormatMagic);
-					MemoryPackSerializer.SerializeAsync(output, data, cancellationToken: token).AsTask().GetAwaiter().GetResult();
+					WriteDatabase(output, data, token);
 					output.Flush(true);
 				}
 				token.ThrowIfCancellationRequested();
@@ -333,6 +371,127 @@ namespace VDF.Core.Utils {
 			finally { File.Delete(staged); }
 		}
 
+		// The generated version-tolerant wrapper stages every field in a second,
+		// pooled writer before emitting any bytes. Stream the entries directly and
+		// backfill the wrapper's length instead. The individual FileEntry formatters
+		// and the VDFDB001 layout stay compatible with existing readers.
+		internal static void WriteDatabase(Stream output, DatabaseWrapper data, CancellationToken token = default) {
+			var sink = new CheckpointBuffer(output, token);
+			using var state = MemoryPackWriterOptionalStatePool.Rent(MemoryPackSerializerOptions.Default);
+			var writer = new MemoryPackWriter<CheckpointBuffer>(ref sink, state);
+			writer.WriteObjectHeader(3);
+			writer.WriteVarInt(sizeof(int));
+			// Reserve MemoryPack's full-width signed Int32 representation, even
+			// for small collections. Only its four data bytes are patched below.
+			writer.WriteVarInt(int.MaxValue);
+			long lengthOffset = output.Position + writer.WrittenCount - sizeof(int);
+			writer.WriteVarInt(sizeof(int));
+			writer.WriteUnmanaged(data.Version);
+			long start = output.Position + writer.WrittenCount;
+			writer.WriteValue(data.Entries);
+			writer.WriteUnmanaged(data.ImageHashPipeline);
+			writer.Flush();
+			sink.Flush();
+			long end = output.Position;
+			// The generated formatter uses Int32 deltas (including wraparound
+			// for very large payloads). Zero alone means the field is absent.
+			int length = unchecked((int)(end - start - sizeof(int)));
+			Span<byte> size = stackalloc byte[sizeof(int)];
+			BinaryPrimitives.WriteInt32LittleEndian(size, length == 0 ? int.MaxValue : length);
+			output.Position = lengthOffset;
+			output.Write(size);
+			output.Position = end;
+		}
+
+		sealed class CheckpointBuffer(Stream output, CancellationToken token) : IBufferWriter<byte> {
+			byte[] buffer = new byte[1024 * 1024];
+			int written;
+			public void Advance(int count) {
+				if ((uint)count > (uint)(buffer.Length - written)) throw new ArgumentOutOfRangeException(nameof(count));
+				written += count;
+			}
+			public Memory<byte> GetMemory(int sizeHint = 0) {
+				if (sizeHint < 0) throw new ArgumentOutOfRangeException(nameof(sizeHint));
+				if (Math.Max(sizeHint, 1) > buffer.Length - written) {
+					Flush();
+					if (sizeHint > buffer.Length) buffer = new byte[sizeHint];
+				}
+				return buffer.AsMemory(written);
+			}
+			public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+			public void Flush() {
+				token.ThrowIfCancellationRequested();
+				if (written == 0) return;
+				output.Write(buffer.AsSpan(0, written));
+				written = 0;
+			}
+		}
+
+		// A modal dialog only edits path keys or removes rows. Snapshot references,
+		// not the potentially multi-gigabyte frame data. Keep the live database
+		// intact until validation and durable publication have succeeded.
+		internal sealed class EditSession {
+			readonly DatabaseWrapper source;
+			readonly long openedRevision;
+			readonly DatabaseDiskState state;
+			readonly string path;
+			internal readonly FileEntry[] Rows;
+
+			internal EditSession() {
+				lock (SyncRoot) {
+					source = DbWrapper;
+					openedRevision = Volatile.Read(ref revision);
+					path = CurrentDatabasePath;
+					state = ReadDatabaseDiskState();
+					Rows = Database.ToArray();
+				}
+			}
+			void CheckCurrent() {
+				if (state.Temporary != null)
+					throw new IOException("The database has a pending recovery checkpoint. Complete recovery before editing.");
+				if (DbWrapper != source || Volatile.Read(ref revision) != openedRevision ||
+					path != CurrentDatabasePath || ReadDatabaseDiskState() != state)
+					throw new IOException("The database changed while editing. Reopen the dialog and retry.");
+			}
+			internal void Commit(IEnumerable<FileEntry> rows) {
+				lock (SyncRoot) {
+					CheckCurrent();
+					var updated = new DatabaseWrapper {
+						Version = source.Version,
+						ImageHashPipeline = source.ImageHashPipeline,
+						Entries = new HashSet<FileEntry>(Rows.Length)
+					};
+					foreach (var row in rows)
+						if (!updated.Entries.Add(row))
+							throw new InvalidOperationException($"Duplicate destination path: {row.Path}");
+					// ScannedFiles_new.db has priority on restart. A failed dialog
+					// must never publish an edit through that recovery mechanism.
+					string stage = path + ".edit-" + Guid.NewGuid().ToString("N");
+					bool owned = false;
+					try {
+						using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+							owned = true;
+							output.Write(FormatMagic);
+							WriteDatabase(output, updated);
+							output.Flush(true);
+						}
+						CheckCurrent();
+						File.Move(stage, path, overwrite: true);
+						owned = false;
+						DbWrapper = updated;
+						_loadedDatabaseState = null;
+						MarkDirty();
+					}
+					catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) {
+						throw new DatabaseSaveException($"Cannot publish database edits. {ex.Message}", ex);
+					}
+					finally {
+						if (owned) File.Delete(stage);
+					}
+				}
+			}
+		}
+
 		internal static void SaveDatabase() {
 			lock (SyncRoot) {
 				try {
@@ -341,7 +500,7 @@ namespace VDF.Core.Utils {
 					Logger.Instance.TryInfo($"Save scanned files to disk ({Database.Count:N0} files).");
 					using (FileStream stream = new(TempDatabasePath, FileMode.Create, FileAccess.Write, FileShare.None)) {
 						stream.Write(FormatMagic);
-						MemoryPackSerializer.SerializeAsync(stream, DbWrapper).AsTask().GetAwaiter().GetResult();
+						WriteDatabase(stream, DbWrapper);
 						// A normal dispose only flushes into the operating-system cache. Force the
 						// completed temp database to stable storage before the atomic rename so an
 						// abrupt power loss keeps either the old database or this complete one.

@@ -236,9 +236,11 @@ namespace VDF.CLI.Commands {
 					DatabaseUtils.CustomDatabaseFolder = null;
 				DatabaseUtils.InvalidateDatabaseFolder();
 
-				ScanResultsPackage package;
+				HashSet<string> resultPaths;
 				try {
-					package = await ScanResultsPackageReader.ReadAsync(results, ct);
+					using var package = new PackageRows(results, ct);
+					resultPaths = package.ReadRows().Where(row => row.ItemInfo != null).Select(row => row.ItemInfo!.Path)
+						.ToHashSet(CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 				}
 				catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException) {
 					Console.Error.WriteLine($"Error reading scan-results package: {ex.Message}");
@@ -250,9 +252,6 @@ namespace VDF.CLI.Commands {
 					return 1;
 				}
 
-				var resultPaths = package.Items
-					.Select(item => item.Path)
-					.ToHashSet(CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 				int sourceCount = DatabaseUtils.Database.Count;
 				DatabaseUtils.Database.RemoveWhere(entry => !resultPaths.Contains(entry.Path));
 				int subsetCount = DatabaseUtils.Database.Count;

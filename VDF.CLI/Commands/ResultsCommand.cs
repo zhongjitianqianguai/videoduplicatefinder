@@ -20,6 +20,7 @@ using System.Text;
 using System.Text.Json;
 using VDF.CLI.Output;
 using VDF.Core;
+using VDF.Core.ViewModels;
 
 namespace VDF.CLI.Commands {
 	internal static class ResultsCommand {
@@ -94,6 +95,8 @@ namespace VDF.CLI.Commands {
 				string output;
 				bool checkPaths = parseResult.GetValue(checkPathsOpt);
 				try {
+					if (parseResult.GetValue(outputOpt) is { } destination)
+						PackageRows.CheckDestination(input, destination.FullName);
 					if (listGroups || groupId != null) {
 						var result = ScanResultsPackageReader.ReadGroups(input, groupId, limit, checkPaths, ct);
 						if (groupId != null && result.Rows.Count == 0) {
@@ -104,7 +107,7 @@ namespace VDF.CLI.Commands {
 						if (thumbnailDirectory != null) {
 							try {
 								var extraction = await ScanResultsPackageReader.ExtractGroupThumbnailsAsync(
-									input, result.Rows, groupId!.Value, thumbnailDirectory, ct);
+									input, result.Rows, groupId!.Value, thumbnailDirectory, ct, result.Generation);
 								Console.Error.WriteLine($"Extracted {extraction.ExtractedCount:N0}/{extraction.ItemCount:N0} thumbnail(s) to: {extraction.DirectoryPath}");
 								Console.Error.WriteLine($"Manifest: {extraction.ManifestPath}");
 							}
@@ -123,11 +126,31 @@ namespace VDF.CLI.Commands {
 						}
 					}
 					else {
-						var package = await ScanResultsPackageReader.ReadAsync(input, ct);
-						var pathCheck = await CheckRequestedPaths(package.Items.Count, package.Items.Select(item => item.Path));
-						output = format == PackageOutputFormat.Summary
-							? FormatSummary(package, pathCheck)
-							: ResultFormatter.Format(package.Items, (OutputFormat)((int)format - 1));
+						using var package = new PackageRows(input, ct);
+						var paths = checkPaths ? new HashSet<string>(OperatingSystem.IsWindows()
+							? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) : null;
+						if (format == PackageOutputFormat.Summary) {
+							var summary = new Summary();
+							foreach (var row in package.ReadRows()) {
+								if (row.ItemInfo is not { } item) continue;
+								paths?.Add(item.Path);
+								summary.Add(item);
+								if (row.Checked) summary.Checked++;
+							}
+							output = summary.Format(input.FullName, package.Version, package.JsonSize, package.ThumbnailBytes,
+								package.HasThumbnailIndex, await CheckRequestedPaths(summary.Count, paths));
+						}
+						else {
+							package.Index(row => {
+								if (row.ItemInfo != null) paths?.Add(row.ItemInfo.Path);
+								return true;
+							});
+							await CheckRequestedPaths(package.Count, paths);
+							var file = parseResult.GetValue(outputOpt);
+							ResultFormatter.WriteGroups(package, (OutputFormat)((int)format - 1), file, ct);
+							if (file != null) Console.Error.WriteLine($"Results written to: {file.FullName}");
+							return 0;
+						}
 					}
 				}
 				catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) {
@@ -209,33 +232,54 @@ namespace VDF.CLI.Commands {
 		}
 
 		internal static string FormatSummary(ScanResultsPackage package, PathCheckSummary? pathCheck = null) {
-			var items = package.Items;
-			int groupCount = items.Select(item => item.GroupId).Distinct().Count();
-			int imageCount = items.Count(item => item.IsImage);
-			int partialClipCount = items.Count(item => item.Flags.HasFlag(DuplicateFlags.PartialClip));
-			var sb = new StringBuilder();
-			sb.AppendLine($"Package: {package.Path}");
-			sb.AppendLine($"Format version: {package.Version}");
-			sb.AppendLine($"Duplicate groups: {groupCount:N0}");
-			sb.AppendLine($"Result items: {items.Count:N0}");
-			sb.AppendLine($"Videos: {items.Count - imageCount:N0}");
-			sb.AppendLine($"Images: {imageCount:N0}");
-			sb.AppendLine($"Partial clips: {partialClipCount:N0}");
-			sb.AppendLine($"Checked items: {package.CheckedCount:N0}");
-			if (items.Count > 0) {
-				sb.AppendLine(string.Create(CultureInfo.InvariantCulture,
-					$"Similarity: min {items.Min(item => item.Similarity):F1}%, avg {items.Average(item => item.Similarity):F1}%, max {items.Max(item => item.Similarity):F1}%"));
+			var summary = new Summary { Checked = package.CheckedCount };
+			foreach (var item in package.Items) summary.Add(item);
+			return summary.Format(package.Path, package.Version, package.ScanJsonBytes,
+				package.ThumbnailBytes, package.HasThumbnailIndex, pathCheck);
+		}
+
+		internal sealed class Summary {
+			readonly HashSet<Guid> groups = [];
+			int imageCount, partialClipCount;
+			float min = float.PositiveInfinity, max = float.NegativeInfinity;
+			double total;
+			internal int Count, Checked;
+
+			internal void Add(DuplicateItem item) {
+				groups.Add(item.GroupId);
+				Count++;
+				if (item.IsImage) imageCount++;
+				if (item.Flags.HasFlag(DuplicateFlags.PartialClip)) partialClipCount++;
+				min = Math.Min(min, item.Similarity);
+				max = Math.Max(max, item.Similarity);
+				total += item.Similarity;
 			}
-			sb.AppendLine($"scan.json: {FormatBytes(package.ScanJsonBytes)}");
-			sb.AppendLine(package.ThumbnailBytes > 0
-				? $"Thumbnail pack: {FormatBytes(package.ThumbnailBytes)} (index: {(package.HasThumbnailIndex ? "yes" : "no")})"
-				: "Thumbnail pack: none");
-			if (pathCheck != null) {
-				sb.AppendLine($"Distinct paths checked: {pathCheck.Total:N0}");
-				sb.AppendLine($"Accessible paths: {pathCheck.Accessible:N0}");
-				sb.AppendLine($"Missing/unavailable paths: {pathCheck.Missing:N0}");
+
+			internal string Format(string path, int version, long bytes, long thumbnailBytes, bool hasIndex, PathCheckSummary? pathCheck) {
+				var sb = new StringBuilder();
+				sb.AppendLine($"Package: {path}");
+				sb.AppendLine($"Format version: {version}");
+				sb.AppendLine($"Duplicate groups: {groups.Count:N0}");
+				sb.AppendLine($"Result items: {Count:N0}");
+				sb.AppendLine($"Videos: {Count - imageCount:N0}");
+				sb.AppendLine($"Images: {imageCount:N0}");
+				sb.AppendLine($"Partial clips: {partialClipCount:N0}");
+				sb.AppendLine($"Checked items: {Checked:N0}");
+				if (Count > 0) {
+					sb.AppendLine(string.Create(CultureInfo.InvariantCulture,
+						$"Similarity: min {min:F1}%, avg {(float)(total / Count):F1}%, max {max:F1}%"));
+				}
+				sb.AppendLine($"scan.json: {FormatBytes(bytes)}");
+				sb.AppendLine(thumbnailBytes > 0
+					? $"Thumbnail pack: {FormatBytes(thumbnailBytes)} (index: {(hasIndex ? "yes" : "no")})"
+					: "Thumbnail pack: none");
+				if (pathCheck != null) {
+					sb.AppendLine($"Distinct paths checked: {pathCheck.Total:N0}");
+					sb.AppendLine($"Accessible paths: {pathCheck.Accessible:N0}");
+					sb.AppendLine($"Missing/unavailable paths: {pathCheck.Missing:N0}");
+				}
+				return sb.ToString();
 			}
-			return sb.ToString();
 		}
 
 		internal static async Task<PathCheckSummary> CheckPathsAsync(IEnumerable<string> paths, CancellationToken ct) {

@@ -79,8 +79,8 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		[JsonIgnore]
-		public ReactiveCommand<Unit, Unit> SelectCommand => ReactiveCommand.Create(() => {
-			ApplicationHelpers.MainWindowDataContext.RunCustomSelection(Data);
+		public ReactiveCommand<Unit, Unit> SelectCommand => ReactiveCommand.CreateFromTask(async () => {
+			await ApplicationHelpers.MainWindowDataContext.RunCustomSelectionAsync(Data);
 		});
 		[JsonIgnore]
 		public ReactiveCommand<Unit, Unit> CancelCommand => ReactiveCommand.Create(() => {

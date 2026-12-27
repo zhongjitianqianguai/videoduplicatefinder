@@ -14,6 +14,7 @@
 // */
 //
 
+using System.Diagnostics;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -89,29 +90,29 @@ namespace VDF.GUI.ViewModels {
 				}
 
 				EnsureSnapshot();
-				ScanProgressText = "正在后台合并增量结果...";
+				var elapsed = Stopwatch.StartNew();
+				ScanProgressText = IsBusyOverlayText = "增量合并 · 正在定位受影响的分组…";
 				return await Task.Run(() => {
 					using var files = IncrementalStageFiles.Create(session.PackagePath, token);
-					string staged = files.PackagePath, stagedIndex = files.IndexPath;
+					string staged = files.PackagePath;
+					using var canonical = session.PrivateIndex == session.Source.IndexPath
+						? DiskResultIndex.OpenExistingForWorker(session.PackagePath, session.PackagePath + ".browse.sqlite",
+							session.Source.PolicyKey, readOnly: false)
+						: null;
 					var index = session.Index;
 					var changed = affectedPaths;
 					if (!directories.SequenceEqual(session.Source.Blacklists)) {
 						changed = new(affectedPaths, PathComparer.ForCurrentPlatform);
 						var filter = new VDF.Core.ScanEngine.LiveExclusions(directories);
-						using var query = index.Connection.CreateCommand();
-						query.CommandText = "SELECT path FROM rows";
-						using var reader = query.ExecuteReader();
-						while (reader.Read()) {
-							token.ThrowIfCancellationRequested();
-							string path = reader.GetString(0);
+						foreach (string path in index.ReadDistinctDeltaPaths(token))
 							if (filter.MatchesFile(path)) changed.Add(path);
-						}
 					}
 					var plan = index.PlanIncrementalMerge(refinedCandidates, changed, token);
-					var regroup = index.FindIncrementalReviewGroups([], blacklist.Except(session.AppliedPairs), token);
-					regroup.UnionWith(plan.ChangedGroups);
-					var replace = index.FindIncrementalReviewGroups([], reviewIndex.ReviewedPairs, token);
-					replace.UnionWith(regroup);
+					// Both sources require the same Prepare pass. Resolve their union
+					// once so Windows only scans the distinct path spellings once.
+					var pairs = blacklist.Except(session.AppliedPairs).Union(reviewIndex.ReviewedPairs);
+					var replace = index.FindIncrementalReviewGroups([], pairs, token);
+					replace.UnionWith(plan.ChangedGroups);
 					using (var lookup = index.Connection.CreateCommand()) {
 						lookup.CommandText = "SELECT group_id FROM rows WHERE id=$id";
 						var id = lookup.Parameters.Add("$id", Microsoft.Data.Sqlite.SqliteType.Integer);
@@ -121,6 +122,12 @@ namespace VDF.GUI.ViewModels {
 							if (lookup.ExecuteScalar() is byte[] group) replace.Add(new Guid(group));
 						}
 					}
+					var publicationIndex = canonical ?? index;
+					var persist = new HashSet<Guid>(session.StructuralGroups);
+					publicationIndex.IncludeProjectedGroups(session.PackagePath, persist, token);
+					if (canonical != null) index.IncludePrunedGroups(persist, token);
+					persist.ExceptWith(replace);
+					replace.ExceptWith(plan.NewGroupIds);
 					int added = 0;
 					var reused = new Dictionary<string, (string Key, int Width, List<TimeSpan> Times, string? Suffix)>(PathComparer.ForCurrentPlatform);
 					List<DuplicateItemVM> Prepare(Guid groupId) {
@@ -163,7 +170,7 @@ namespace VDF.GUI.ViewModels {
 						return rows;
 					}
 					string policyKey = PolicyKey();
-					if (replace.Count == 0 && plan.NewGroupIds.Count == 0 && !index.HasPrunedRows &&
+					if (replace.Count == 0 && persist.Count == 0 && plan.NewGroupIds.Count == 0 &&
 						policyKey == session.Source.PolicyKey) {
 						using var lease = DiskResultIndex.AcquireBuildLease(session.PackagePath + ".browse.sqlite", token);
 						if (ResultPackageRevision.Read(session.PackagePath) != revision)
@@ -171,14 +178,52 @@ namespace VDF.GUI.ViewModels {
 						Dispatcher.UIThread.Invoke(EnsureSnapshot);
 						return (0, false);
 					}
-					index.StageDelta(session.PackagePath, staged, stagedIndex, policyKey, replace,
-						Prepare, plan.NewGroupIds.SelectMany(Prepare),
-						provider == null ? null : archive => provider.WriteIncrementalEntries(archive, token), token);
-					token.ThrowIfCancellationRequested();
+					long done = 0, lastUpdate = -1000;
+					long total = (long)replace.Count + persist.Count + plan.NewGroupIds.Count;
+					void Report(string phase, bool force = false) {
+						if (!force && elapsed.ElapsedMilliseconds - lastUpdate < 500) return;
+						lastUpdate = elapsed.ElapsedMilliseconds;
+						Dispatcher.UIThread.Invoke(() => {
+							if (ReferenceEquals(indexedResults, session))
+								ScanProgressText = IsBusyOverlayText = $"增量合并 · {phase} · {done:N0}/{total:N0} 组 · {elapsed.Elapsed:hh\\:mm\\:ss}";
+						});
+					}
+					IEnumerable<(Guid? Original, IEnumerable<DuplicateItemVM> Rows)> Changes() {
+						foreach (var gid in replace.Concat(persist)) {
+							token.ThrowIfCancellationRequested();
+							Report("写入变更");
+							List<DuplicateItemVM> rows;
+							if (replace.Contains(gid)) rows = Prepare(gid);
+							else {
+								// Pruning and structural edits have already been applied to
+								// this view. Don't re-run review or drop manual singletons.
+								rows = index.ReadRetainedGroup(gid, token);
+								foreach (var row in rows) ApplyIndexedEdits(row, edits, checks);
+							}
+							if (rows.Count == 0 || canonical == null || canonical.HasGroup(gid))
+								yield return (gid, rows);
+							else foreach (var group in rows.GroupBy(row => row.ItemInfo.GroupId))
+								yield return (null, group);
+							done++;
+						}
+						foreach (var gid in plan.NewGroupIds) {
+							token.ThrowIfCancellationRequested();
+							Report("写入新增");
+							foreach (var group in Prepare(gid).GroupBy(row => row.ItemInfo.GroupId))
+								yield return (null, group);
+							done++;
+						}
+					}
+					DiskResultIndex.WriteGroupPatch(staged, Changes(), zip => {
+						publicationIndex.WriteProjectionOrder(zip, token);
+						Report("写入新增缩略图", true);
+						provider?.WriteDeltaEntries(zip, token);
+					}, token);
 					if (PolicyKey() != policyKey) throw new IOException("合并期间黑名单文件发生变化。");
-					files.RecordCommitIntent(revision, ResultPackageRevision.Read(staged));
-					DiskResultIndex.PublishIncrementalPackage(revision, staged, stagedIndex, session.PackagePath,
-						policyKey, publish => Dispatcher.UIThread.Invoke(() => { EnsureSnapshot(); publish(); }), token);
+					Report("提交变更并更新索引", true);
+					publicationIndex.CommitGroupPatch(session.PackagePath, revision, staged, policyKey,
+						publish => Dispatcher.UIThread.Invoke(() => { EnsureSnapshot(); publish(); }), token);
+					Logger.Instance.TryInfo($"Incremental groups committed: groups={done:N0}, patch={new FileInfo(staged).Length:N0} bytes, elapsed={elapsed.Elapsed}.");
 					return (added, true);
 				}, token);
 			}

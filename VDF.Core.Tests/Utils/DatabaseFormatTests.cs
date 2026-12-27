@@ -26,6 +26,170 @@ namespace VDF.Core.Tests.Utils;
 /// round-trip losslessly.
 /// </summary>
 public class DatabaseFormatTests {
+	[Fact]
+	public void DialogSession_FailedPublishCannotBecomeRecoveryCheckpoint() {
+		if (!OperatingSystem.IsWindows()) return; // FileShare.Delete is enforced by Windows.
+		string folder = Directory.CreateTempSubdirectory("vdf-db-deny-replace-").FullName;
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(folder, false));
+			var original = new FileEntry { Path = Path.Combine(folder, "original.mp4") };
+			DatabaseUtils.Database.Add(original);
+			DatabaseUtils.SaveDatabase();
+			string path = Path.Combine(folder, "ScannedFiles.db");
+			string pending = Path.Combine(folder, "ScannedFiles_new.db");
+			using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+				var edit = new DatabaseUtils.EditSession();
+				var failure = Assert.Throws<DatabaseSaveException>(() => edit.Commit([]));
+				Assert.True(failure.InnerException is UnauthorizedAccessException or IOException);
+				Assert.Same(original, Assert.Single(DatabaseUtils.Database));
+				Assert.False(File.Exists(pending));
+				Assert.Empty(Directory.EnumerateFiles(folder, "*.edit-*"));
+			}
+			Assert.True(DatabaseUtils.LoadDatabase(folder, false));
+			Assert.Equal(original.Path, Assert.Single(DatabaseUtils.Database).Path);
+			File.Copy(path, pending);
+			var checkpoint = File.ReadAllBytes(pending);
+			Assert.True(DatabaseUtils.LoadDatabase(folder, false));
+			Assert.Throws<IOException>(() => new DatabaseUtils.EditSession().Commit([]));
+			Assert.Equal(checkpoint, File.ReadAllBytes(pending));
+			Assert.True(DatabaseUtils.LoadDatabase(folder, false));
+			Assert.Equal(original.Path, Assert.Single(DatabaseUtils.Database).Path);
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(folder, recursive: true);
+		}
+	}
+
+	[Fact]
+	public void SamplingCache_CompactsSpareCapacityWithoutDroppingAnyHistoricalPosition() {
+		var row = new FileEntry { Path = Path.GetFullPath("history.mp4") };
+		int capacity = row.grayBytes.EnsureCapacity(100);
+		row.PHashes.EnsureCapacity(100);
+		for (int i = 0; i < 15; i++) {
+			row.grayBytes[i] = [(byte)i];
+			row.PHashes[i] = (ulong)i;
+		}
+		row.TrimSamplingCapacity();
+		Assert.True(row.grayBytes.EnsureCapacity(0) < capacity);
+		Assert.True(row.PHashes.EnsureCapacity(0) < capacity);
+		var copy = MemoryPackSerializer.Deserialize<FileEntry>(MemoryPackSerializer.Serialize(row))!;
+		Assert.Equal(15, copy.FrameCount);
+		Assert.Equal(15, copy.HashCount);
+		for (int i = 0; i < 15; i++) {
+			Assert.Equal((byte)i, copy.grayBytes[i]![0]);
+			Assert.Equal((ulong)i, copy.PHashes[i]);
+		}
+	}
+
+	[Fact]
+	public void StreamingCheckpoint_AllowsStockReaderAndLimitsWriteBuffer() {
+		var db = new DatabaseWrapper { Version = 7, ImageHashPipeline = 2 };
+		byte[] sample = Enumerable.Repeat((byte)55, 1024).ToArray();
+		for (int i = 0; i < 2100; i++) {
+			var entry = new FileEntry { Path = Path.GetFullPath($"clip{i}.mp4") };
+			entry.grayBytes[0] = sample;
+			entry.PHashes[0] = (ulong)i;
+			db.Entries.Add(entry);
+		}
+		using var stream = new RecordingStream();
+		stream.Write("VDFDB001"u8);
+		DatabaseUtils.WriteDatabase(stream, db);
+		Assert.True(stream.Length > 2 * 1024 * 1024);
+		Assert.InRange(stream.MaxWrite, 1, 1024 * 1024);
+		Assert.Equal(stream.Length, stream.Position);
+		var restored = MemoryPackSerializer.Deserialize<DatabaseWrapper>(
+			stream.GetBuffer().AsSpan(8, (int)stream.Length - 8))!;
+		Assert.Equal(db.Version, restored.Version);
+		Assert.Equal(db.ImageHashPipeline, restored.ImageHashPipeline);
+		Assert.Equal(db.Entries.Count, restored.Entries.Count);
+		using (var mapped = new FileStream(Path.GetTempFileName(), FileMode.Open, FileAccess.ReadWrite,
+			FileShare.None, 4096, FileOptions.DeleteOnClose)) {
+			stream.WriteTo(mapped);
+			mapped.Flush();
+			var segmented = DatabaseUtils.ReadDatabase(mapped, true, mappedBlockSize: 4093);
+			Assert.Equal(db.Entries.Count, segmented.Entries.Count);
+			Assert.Equal(db.ImageHashPipeline, segmented.ImageHashPipeline);
+			foreach (var item in segmented.Entries)
+				Assert.Equal(sample, item.grayBytes[0]);
+		}
+		foreach (var row in restored.Entries) {
+			Assert.True(db.Entries.TryGetValue(row, out var expected));
+			Assert.Equal(expected.PHashes[0], row.PHashes[0]);
+			Assert.Equal(sample, row.grayBytes[0]);
+		}
+		using var canceled = new CancellationTokenSource();
+		canceled.Cancel();
+		Assert.Throws<OperationCanceledException>(() => DatabaseUtils.WriteDatabase(stream, db, canceled.Token));
+	}
+
+	sealed class RecordingStream : MemoryStream {
+		public int MaxWrite;
+		public override void Write(ReadOnlySpan<byte> buffer) {
+			MaxWrite = Math.Max(MaxWrite, buffer.Length);
+			base.Write(buffer);
+		}
+	}
+
+	[Fact]
+	public void EmptyCaches_DoNotShareWritesOrChangeFormats() {
+		var a = new FileEntry { Path = Path.GetFullPath("a.mp4") };
+		var b = new FileEntry { Path = Path.GetFullPath("b.mp4") };
+		Assert.Same(a.StoredFrames, b.StoredFrames);
+		Assert.Same(a.StoredHashes, b.StoredHashes);
+		var db = new DatabaseWrapper { Entries = [a, b] };
+		var json = System.Text.Json.JsonSerializer.Serialize(db, CoreJsonContext.Default.DatabaseWrapper);
+		Assert.Contains("\"grayBytes\":{}", json);
+		Assert.Contains("\"PHashes\":{}", json);
+		Assert.DoesNotContain("StoredFrames", json);
+		var populated = new FileEntry { Path = a.Path };
+		populated.grayBytes[1] = [1, 2];
+		populated.PHashes[1] = 3;
+		MemoryPackSerializer.Deserialize(MemoryPackSerializer.Serialize(populated), ref a);
+		Assert.Equal(1, a!.FrameCount);
+		Assert.Equal(1, a.HashCount);
+		Assert.Empty(b.StoredFrames);
+		Assert.Empty(b.StoredHashes);
+		Assert.Empty(b.grayBytes);
+		Assert.Empty(b.PHashes);
+	}
+
+	[Fact]
+	public void DialogSession_OnlyChangesEditedRowsAndRejectsCollisionsOrStaleWrites() {
+		string dir = Directory.CreateTempSubdirectory("vdf-db-edit-").FullName;
+		try {
+			Assert.True(DatabaseUtils.LoadDatabase(dir, false));
+			var a = new FileEntry { Path = Path.Combine(dir, "one.mp4") };
+			var b = new FileEntry { Path = Path.Combine(dir, "two.mp4") };
+			a.grayBytes[0] = [42];
+			DatabaseUtils.Database.UnionWith([a, b]);
+			DatabaseUtils.SaveDatabase();
+			var editor = new DatabaseUtils.EditSession();
+			var stale = new DatabaseUtils.EditSession();
+			Assert.Throws<InvalidOperationException>(() => editor.Commit([a.WithPath(b.Path), b]));
+			Assert.Contains(a, DatabaseUtils.Database);
+			var moved = a.WithPath(Path.Combine(dir, "new.mp4"));
+			Assert.Same(a.grayBytes, moved.grayBytes);
+			editor.Commit([moved, b]);
+			Assert.Throws<IOException>(() => stale.Commit(stale.Rows));
+			Assert.DoesNotContain(a, DatabaseUtils.Database);
+			Assert.Contains(moved, DatabaseUtils.Database);
+			new DatabaseUtils.EditSession().Commit([moved]);
+			Assert.True(DatabaseUtils.LoadDatabase(dir, false));
+			var restored = Assert.Single(DatabaseUtils.Database);
+			Assert.Equal(moved.Path, restored.Path);
+			Assert.Equal((byte)42, restored.grayBytes[0]![0]);
+		}
+		finally {
+			DatabaseUtils.CustomDatabaseFolder = null;
+			DatabaseUtils.InvalidateDatabaseFolder();
+			DatabaseUtils.Database.Clear();
+			Directory.Delete(dir, recursive: true);
+		}
+	}
+
 	static string Asset(string name) =>
 		Path.Combine(AppContext.BaseDirectory, "TestAssets", name);
 

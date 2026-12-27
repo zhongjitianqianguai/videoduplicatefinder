@@ -93,8 +93,8 @@ namespace VDF.Web.Services {
 
 		public ScanService(WebSettingsService settingsService) {
 			var decoders = new SemaphoreSlim(Math.Clamp(Environment.ProcessorCount / 2, 1, 4));
-			HqThumbnails = new(decoders, 4096, 256L * 1024 * 1024);
-			FullThumbnails = new(decoders, 64, 256L * 1024 * 1024);
+			HqThumbnails = new(decoders, 4096, 256L * 1024 * 1024, ThumbnailCache.HighMemoryLoad);
+			FullThumbnails = new(decoders, 64, 256L * 1024 * 1024, ThumbnailCache.HighMemoryLoad);
 			_settingsService = settingsService;
 			settingsService.Load(_engine.Settings);
 
@@ -205,6 +205,9 @@ namespace VDF.Web.Services {
 				.ToHashSet();
 			_engine.Duplicates.RemoveWhere(row => !keep.Contains(row.GroupId));
 			PublishResults();
+			var retained = published!.ByPath;
+			HqThumbnails.RemoveMissing(retained.ContainsKey);
+			FullThumbnails.RemoveMissing(retained.ContainsKey);
 		}
 
 		// === Batch file operations (delete / move / link) ===

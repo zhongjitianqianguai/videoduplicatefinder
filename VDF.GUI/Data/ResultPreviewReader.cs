@@ -21,6 +21,7 @@ using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using VDF.Core.Utils;
 
 namespace VDF.GUI.Data {
 	public sealed record ResultPreviewRow(string Path, Guid GroupId, long SizeBytes, float Similarity) {
@@ -34,10 +35,37 @@ namespace VDF.GUI.Data {
 
 		internal static ResultPreviewRow[] Read(string packagePath, CancellationToken token) {
 			token.ThrowIfCancellationRequested();
+			using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
 			try {
 				using var source = new FileStream(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
 				using var archive = new ZipArchive(source, ZipArchiveMode.Read);
-				return Read(archive, token);
+				using var delta = ResultDeltaLog.Open(packagePath);
+				if (delta.Generation == 0) return Read(archive, token);
+				// The preview is optional; never delay the actual build for a
+				// full journal replay. Charge decompressed changes to the same
+				// budget as the base prefix. Never sample obsolete base rows.
+				budget.CancelAfter(TimeSpan.FromSeconds(1));
+				int remaining = MaxInputBytes;
+				for (int i = delta.Paths.Count - 1; i >= 0; i--) {
+					budget.Token.ThrowIfCancellationRequested();
+					using var zip = ZipFile.OpenRead(delta.Paths[i]);
+					var changes = zip.GetEntry("changes.bin") ?? throw new InvalidDataException("Missing incremental rows.");
+					if (changes.Length > remaining) {
+						// Only the newest patch is guaranteed not to be superseded.
+						// If even that exceeds the budget wait for the normal index.
+						if (i == delta.Paths.Count - 1) return [];
+						return Read(archive, budget.Token, [delta.Paths[^1]], 0);
+					}
+					remaining -= (int)changes.Length;
+					if (zip.GetEntry("projection.bin") is { } projection) {
+						if (projection.Length > remaining) return [];
+						remaining -= (int)projection.Length;
+					}
+				}
+				return Read(archive, budget.Token, delta.Paths, remaining);
+			}
+			catch (OperationCanceledException) when (!token.IsCancellationRequested && budget.IsCancellationRequested) {
+				return [];
 			}
 			catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) {
 				token.ThrowIfCancellationRequested();
@@ -46,17 +74,22 @@ namespace VDF.GUI.Data {
 		}
 
 		// Archive order only. Group policy, filesystem checks and sorting belong to the finished index.
-		internal static ResultPreviewRow[] Read(ZipArchive archive, CancellationToken token) {
+		internal static ResultPreviewRow[] Read(ZipArchive archive, CancellationToken token) =>
+			Read(archive, token, [], MaxInputBytes);
+
+		static ResultPreviewRow[] Read(ZipArchive archive, CancellationToken token, IReadOnlyList<string> changes, int inputBytes) {
 			token.ThrowIfCancellationRequested();
 			var rows = new List<ResultPreviewRow>(MaxRows);
 			try {
 				if (archive.GetEntry("scan.json") is not { } entry) return [];
 				using var data = entry.Open();
-				using var prefix = new PrefixStream(data);
+				using var prefix = new PrefixStream(data, inputBytes);
+				IEnumerable<ScanResultRow> source = inputBytes == 0 ? [] : ScanResultRowReader.ReadRowsWithOffsets(prefix, token);
+				if (changes.Count != 0) source = ResultDeltaReplay.Replay(source, changes, token);
 				int examined = 0;
-				foreach (byte[] payload in ScanResultRowReader.ReadRows(prefix, token)) {
+				foreach (var row in source) {
 					try {
-						var info = JsonSerializer.Deserialize(payload, PreviewInputContext.Default.PreviewInput)?.ItemInfo;
+						var info = JsonSerializer.Deserialize(row.Payload, PreviewInputContext.Default.PreviewInput)?.ItemInfo;
 						if (info?.Path is { Length: > 0 and <= 32767 } path && !string.IsNullOrWhiteSpace(path)
 							&& float.IsFinite(info.Similarity))
 							rows.Add(new(path, info.GroupId, info.SizeLong, info.Similarity));
@@ -74,8 +107,8 @@ namespace VDF.GUI.Data {
 			return rows.ToArray();
 		}
 
-		sealed class PrefixStream(Stream source) : Stream {
-			int remaining = MaxInputBytes;
+		sealed class PrefixStream(Stream source, int limit) : Stream {
+			int remaining = limit;
 			public override int Read(byte[] buffer, int offset, int count) {
 				if (remaining == 0) return 0;
 				int read = source.Read(buffer, offset, Math.Min(count, remaining));

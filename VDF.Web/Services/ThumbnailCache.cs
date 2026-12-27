@@ -20,8 +20,10 @@ using System.Collections.Concurrent;
 namespace VDF.Web.Services;
 
 /// <summary>One decode per key. A disconnected viewer cannot cancel another viewer's frame.</summary>
-internal sealed class ThumbnailCache(SemaphoreSlim decoders, int maxEntries, long maxBytes) {
-	sealed class Request {
+internal sealed class ThumbnailCache(SemaphoreSlim decoders, int maxEntries, long maxBytes,
+	Func<bool>? memoryPressure = null) {
+	sealed class Request(string? path) {
+		internal string? Path => path;
 		internal readonly CancellationTokenSource Cancellation = new();
 		internal Task<byte[]?> Task = null!;
 		internal int Viewers;
@@ -30,7 +32,7 @@ internal sealed class ThumbnailCache(SemaphoreSlim decoders, int maxEntries, lon
 	readonly object gate = new();
 	readonly Dictionary<string, Request> pending = new();
 	readonly LinkedList<string> recent = new();
-	readonly Dictionary<string, LinkedListNode<string>> positions = new();
+	readonly Dictionary<string, (LinkedListNode<string> Node, string? Path)> positions = new();
 	long bytes;
 	internal ConcurrentDictionary<string, byte[]> Frames { get; } = new();
 
@@ -46,19 +48,48 @@ internal sealed class ThumbnailCache(SemaphoreSlim decoders, int maxEntries, lon
 		}
 	}
 
-	internal async Task<byte[]?> GetAsync(string key, Func<CancellationToken, byte[]?> decode, CancellationToken token) {
+	internal void RemoveMissing(Func<string, bool> retained) {
+		lock (gate) {
+			var stale = positions.Values
+				.Where(pair => pair.Path is string path && !retained(path))
+				.Select(pair => pair.Node)
+				.ToArray();
+			foreach (var node in stale)
+				Evict(node);
+			foreach (var pair in pending.Where(pair => pair.Value.Path != null && !retained(pair.Value.Path)).ToArray()) {
+				pending.Remove(pair.Key);
+				pair.Value.Cancellation.Cancel();
+			}
+		}
+	}
+
+	void Evict(LinkedListNode<string> node) {
+		positions.Remove(node.Value);
+		recent.Remove(node);
+		if (Frames.TryRemove(node.Value, out var removed)) {
+			bytes -= removed.Length;
+		}
+	}
+
+	internal static bool HighMemoryLoad() {
+		var info = GC.GetGCMemoryInfo();
+		return info.HighMemoryLoadThresholdBytes > 0 && info.MemoryLoadBytes >= info.HighMemoryLoadThresholdBytes;
+	}
+
+	internal async Task<byte[]?> GetAsync(string key, Func<CancellationToken, byte[]?> decode, CancellationToken token,
+		string? path = null) {
 		token.ThrowIfCancellationRequested();
 		Request work;
 		lock (gate) {
 			if (Frames.TryGetValue(key, out var frame)) {
 				if (positions.TryGetValue(key, out var node)) {
-					recent.Remove(node);
-					recent.AddFirst(node);
+					recent.Remove(node.Node);
+					recent.AddFirst(node.Node);
 				}
 				return frame;
 			}
 			if (!pending.TryGetValue(key, out work!)) {
-				pending[key] = work = new Request();
+				pending[key] = work = new Request(path);
 				work.Task = RunAsync(key, work, decode);
 			}
 			work.Viewers++;
@@ -86,13 +117,14 @@ internal sealed class ThumbnailCache(SemaphoreSlim decoders, int maxEntries, lon
 			if (frame is not { Length: > 0 } || frame.Length > maxBytes) return frame;
 			lock (gate) {
 				if (pending.GetValueOrDefault(key) != work) return null;
-				while ((positions.Count >= maxEntries || bytes + frame.Length > maxBytes) &&
-					recent.Last is { } oldest) {
-					positions.Remove(oldest.Value);
-					recent.RemoveLast();
-					if (Frames.TryRemove(oldest.Value, out var removed)) bytes -= removed.Length;
-				}
-				positions[key] = recent.AddFirst(key);
+				// Under system pressure keep serving original bytes, evict cold entries
+				// before retaining the latest frame. Restore the normal budget automatically.
+				long budget = memoryPressure?.Invoke() == true ? maxBytes / 4 : maxBytes;
+				while ((positions.Count >= maxEntries || bytes + frame.Length > budget) &&
+					recent.Last is { } oldest)
+					Evict(oldest);
+				if (frame.Length > budget) return frame;
+				positions[key] = (recent.AddFirst(key), work.Path);
 				Frames[key] = frame;
 				bytes += frame.Length;
 			}

@@ -17,6 +17,7 @@
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 using MemoryPack;
 using VDF.Core.Utils;
 
@@ -32,7 +33,7 @@ namespace VDF.Core {
 		public FileEntry(string file) : this(new FileInfo(file)) { }
 		public FileEntry(FileInfo fileInfo) {
 			_Path = fileInfo.FullName;
-			Folder = fileInfo.Directory?.FullName ?? string.Empty;
+			Folder = ReuseFolder(fileInfo.Directory?.FullName ?? string.Empty);
 			var extension = fileInfo.Extension;
 			IsImage = FileUtils.ImageExtensions.Any(x => extension.EndsWith(x, StringComparison.OrdinalIgnoreCase));			
 			DateTime fileCreationTimeUtc = fileInfo.CreationTimeUtc;
@@ -62,8 +63,41 @@ namespace VDF.Core {
 		 }
 		[MemoryPackOrder(1)]
 		public string Folder;
-		[MemoryPackOrder(2)]
-		public Dictionary<double, byte[]?> grayBytes = new();
+		// Directory walks and saved records generally contain long runs of siblings.
+		// Avoid a global intern table (which would retain every directory forever).
+		[ThreadStatic]
+		static string? lastFolder;
+		static string ReuseFolder(string folder) =>
+			lastFolder != null && lastFolder == folder ? lastFolder : lastFolder = folder;
+		[MemoryPackOnDeserialized]
+		void ReuseSerializedFolder() => Folder = ReuseFolder(Folder);
+		// Keep empty caches allocation-free on rows without any successful samples.
+		// The shared empty values are only ever read by the generated writer.
+		static readonly Dictionary<double, byte[]?> EmptyFrames = new();
+		static readonly Dictionary<double, ulong?> EmptyHashes = new();
+		Dictionary<double, byte[]?>? frames;
+		Dictionary<double, ulong?>? hashes;
+		[MemoryPackIgnore, JsonIgnore]
+		public Dictionary<double, byte[]?> grayBytes {
+			get => frames ??= new();
+			set => frames = value;
+		}
+		[MemoryPackInclude, MemoryPackOrder(2), JsonInclude, JsonPropertyName(nameof(grayBytes))]
+		internal Dictionary<double, byte[]?> StoredFrames {
+			get => frames ?? EmptyFrames;
+			set => frames = value is { Count: > 0 } ? value : null;
+		}
+		[MemoryPackIgnore]
+		internal int FrameCount => frames?.Count ?? 0;
+		[MemoryPackIgnore]
+		internal int HashCount => hashes?.Count ?? 0;
+
+		// A change in sampling settings can grow both dictionaries past their
+		// doubling threshold. Retain every old position for offline/quick scans.
+		internal void TrimSamplingCapacity() {
+			frames?.TrimExcess();
+			hashes?.TrimExcess();
+		}
 		[MemoryPackOrder(3)]
 		public MediaInfo? mediaInfo;
 		[MemoryPackOrder(4)]
@@ -74,8 +108,23 @@ namespace VDF.Core {
 		public DateTime DateModified;
 		[MemoryPackOrder(7)]
 		public long FileSize;
-		[MemoryPackOrder(8)]
-		public Dictionary<double, ulong?> PHashes = new();
+		[MemoryPackIgnore, JsonIgnore]
+		public Dictionary<double, ulong?> PHashes {
+			get => hashes ??= new();
+			set => hashes = value;
+		}
+		[MemoryPackInclude, MemoryPackOrder(8), JsonInclude, JsonPropertyName(nameof(PHashes))]
+		internal Dictionary<double, ulong?> StoredHashes {
+			get => hashes ?? EmptyHashes;
+			set => hashes = value is { Count: > 0 } ? value : null;
+		}
+		// Deserialize(ref existing) reuses collection instances. Keep its writes
+		// away from the read-only empty sentinels used during serialization.
+		[MemoryPackOnDeserializing]
+		void PrepareOverwrite() {
+			frames ??= new();
+			hashes ??= new();
+		}
 		/// <summary>
 		/// Aggregated audio fingerprint: one <c>uint</c> per second of audio.
 		/// <c>null</c> = not yet extracted; empty array = file has no audio track.
@@ -151,5 +200,14 @@ namespace VDF.Core {
 		public override int GetHashCode() => CoreUtils.IsWindows ?
 			StringComparer.OrdinalIgnoreCase.GetHashCode(Path) :
 			HashCode.Combine(Path);
+
+		// Dialog edits are path-only. Never mutate the key of an entry that is
+		// still in the live HashSet, or copy its potentially large frame data.
+		internal FileEntry WithPath(string path) {
+			if (StringComparer.Ordinal.Equals(Path, path)) return this;
+			var copy = (FileEntry)MemberwiseClone();
+			copy.Path = path;
+			return copy;
+		}
 	}
 }

@@ -29,6 +29,7 @@ using VDF.GUI.Views;
 
 namespace VDF.GUI.ViewModels {
 	public partial class MainWindowVM {
+		InMemoryResultSnapshot? inMemoryBackup;
 		CancellationTokenSource? incrementalDeepReviewCancellation;
 		Task? incrementalDeepReviewTask;
 		Process? incrementalDeepReviewProcess;
@@ -321,12 +322,31 @@ namespace VDF.GUI.ViewModels {
 				if (!PreparedViewIsCurrent(prepared)) continue;
 				string path = BackupScanResultsFile;
 				Logger.Instance.Info($"Saving refined incremental result: rows={prepared.ItemCount:N0}, groups={prepared.GroupCount:N0}.");
+				if (inMemoryBackup is { } previous && previous.Matches(path, Utils.ThumbCacheHelpers.Provider)) {
+					await scanResultsExportGate.WaitAsync(cancellationToken);
+					try {
+						if (previous != inMemoryBackup) continue;
+						inMemoryBackup = await Task.Run(() => previous.Append(rows, publish => Dispatcher.UIThread.Invoke(() => {
+							cancellationToken.ThrowIfCancellationRequested();
+							if (exclusions != Scanner.LiveBlacklist) throw new ExclusionsChangedException();
+							if (!PreparedViewIsCurrent(prepared) || !previous.Matches(BackupScanResultsFile, Utils.ThumbCacheHelpers.Provider))
+								throw new IOException("The result view changed during incremental publication.");
+							var grid = GetDataGrid;
+							publish();
+							TryApplyPreparedDuplicatesView(prepared, grid, replaceDuplicates: true);
+						}), cancellationToken), cancellationToken);
+						deepReviewIndex = reviewIndex;
+						Scanner.CompleteIncrementalScan();
+						return newRows.Count;
+					}
+					finally { scanResultsExportGate.Release(); }
+				}
 				bool saved = await ExportScanResults(path, incrementalItems: rows, commitIncremental: stagedPath => {
 					// Keep the old file, live list, and resume marker together until
 					// the staged backup is complete and the UI snapshot is current.
 					if (exclusions != Scanner.LiveBlacklist || cancellationToken.IsCancellationRequested || !PreparedViewIsCurrent(prepared)) return false;
 					var grid = GetDataGrid;
-					File.Move(stagedPath, path, overwrite: true);
+					ResultPackageRevision.ReplaceExport(stagedPath, path);
 					TryApplyPreparedDuplicatesView(prepared, grid, replaceDuplicates: true);
 					deepReviewIndex = reviewIndex;
 					Scanner.CompleteIncrementalScan();

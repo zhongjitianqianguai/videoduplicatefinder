@@ -16,13 +16,17 @@
 
 using System.IO.Compression;
 using System.Threading;
+using VDF.Core.Utils;
 
 namespace VDF.GUI.Data {
 	internal readonly record struct ResultPackageRevision(long Bytes, long ModifiedUtc, uint ScanCrc, long ScanBytes,
 		uint? PreviewCrc, uint? DirectoryCrc) {
+		public long Generation { get; init; }
+
 		internal static ResultPackageRevision Read(string path) {
+			using var delta = ResultDeltaLog.Open(path);
 			using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-			return Read(input);
+			return Read(input) with { Generation = delta.Generation };
 		}
 
 		static ResultPackageRevision Read(FileStream input) {
@@ -33,27 +37,48 @@ namespace VDF.GUI.Data {
 				scan.Length, zip.GetEntry("thumbs.pack")?.Crc32, zip.GetEntry("thumbs.idx")?.Crc32);
 		}
 
+		internal static void ReplaceExport(string staged, string destination) {
+			// An ordinary new export must not acquire a permanent neighbour file.
+			// Fail a competing backup publication rather than blocking the UI
+			// thread which the active publisher may need for its final check.
+			string gate = destination + ".browse.sqlite.build.lock";
+			using var lease = File.Exists(gate) || File.Exists(destination + ".delta.head") ||
+				Path.GetFileName(destination).Equals("backup.scanresults", StringComparison.OrdinalIgnoreCase)
+				? new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
+			if (File.Exists(destination + ".delta.head") || File.Exists(destination + ".delta.head.replacing")) {
+				if (!File.Exists(destination))
+					throw new IOException("An incremental backup is missing its base package. Restore it before overwriting.");
+				using var log = ResultDeltaLog.Open(destination);
+				log.ReplaceBase(() => File.Move(staged, destination, overwrite: true));
+			}
+			else File.Move(staged, destination, overwrite: true);
+		}
+
 		internal ResultPackageRevision CommitReview(string staged, string destination, Action? afterCommit = null,
 			Action? beforeReplace = null, Action<Action>? commitOnUi = null, CancellationToken token = default) {
 			using var lease = DiskResultIndex.AcquireBuildLease(destination + ".browse.sqlite", token);
 			if (Read(destination) != this) throw new IOException("The saved results changed in another window. Export to a different file to keep this review.");
+			using var delta = ResultDeltaLog.Open(destination);
 			var expected = Read(staged);
+			if (expected.Generation != 0) throw new IOException("A staged replacement must be self-contained.");
 			beforeReplace?.Invoke();
 			token.ThrowIfCancellationRequested();
 			string displaced = staged + ".previous";
-			void Replace() => File.Replace(staged, destination, displaced);
+			var expectedPrevious = this with { Generation = 0 };
+			void Replace() => delta.ReplaceBase(() => {
+				File.Replace(staged, destination, displaced);
+				using var published = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
+				if (Read(published) != expected)
+					throw new IOException($"The results changed during the save. Export the open review to a different file. The previous package is in {displaced}.");
+				if (Read(displaced) != expectedPrevious) {
+					published.Dispose();
+					string review = staged + ".conflict.zip";
+					File.Replace(displaced, destination, review);
+					throw new IOException($"The results changed during the save. The previous package was restored and the displaced output was kept at {review}.");
+				}
+			});
 			if (commitOnUi == null) Replace();
 			else commitOnUi(Replace);
-			using var published = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read);
-			if (Read(published) != expected) {
-				throw new IOException($"The results changed during the save. Export the open review to a different file. The previous package is in {displaced}.");
-			}
-			if (Read(displaced) != this) {
-				published.Dispose();
-				string review = staged + ".conflict.zip";
-				File.Replace(displaced, destination, review);
-				throw new IOException($"The results changed during the save. The previous package was restored and the displaced output was kept at {review}.");
-			}
 			afterCommit?.Invoke();
 			File.Delete(displaced);
 			return expected;

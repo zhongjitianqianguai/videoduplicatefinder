@@ -233,23 +233,24 @@ namespace VDF.GUI.ViewModels {
 			ViewConfiguration configuration,
 			int collectionVersion,
 			int selectionVersion,
-			IReadOnlySet<DuplicateItemVM>? reusedItems = null, bool indexedVisibility = false) {
-			var itemSnapshot = items.ToArray();
-			var source = new AvaloniaList<DuplicateItemVM>();
-			source.AddRange(itemSnapshot);
+			IReadOnlySet<DuplicateItemVM>? reusedItems = null, bool indexedVisibility = false) =>
+			PrepareDetachedRows(new AvaloniaList<DuplicateItemVM>(items), configuration, collectionVersion,
+				selectionVersion, reusedItems, indexedVisibility);
 
+		PreparedDuplicatesView PrepareDetachedRows(
+			AvaloniaList<DuplicateItemVM> source, ViewConfiguration configuration, int collectionVersion,
+			int selectionVersion, IReadOnlySet<DuplicateItemVM>? reusedItems = null, bool indexedVisibility = false) {
 			var groupStatistics = new Dictionary<Guid, (long TotalSize, int Count)>();
 			var rowsByGroup = new DuplicateGroupRows();
 			var checkedCounts = new Dictionary<Guid, int>();
 			var pathHits = new HashSet<Guid>();
-			var metricTotals = new Dictionary<Guid, long>();
 			long checkedSize = 0;
 			long totalSize = 0;
 			long savings = 0;
 			var largestByGroup = new Dictionary<Guid, long>();
 			bool groupsAreContiguous = true;
 			Guid previousGroup = default;
-			foreach (var item in itemSnapshot) {
+			foreach (var item in source) {
 				Guid groupId = item.ItemInfo.GroupId;
 				rowsByGroup.Add(item);
 				long size = item.ItemInfo.SizeLong;
@@ -263,10 +264,9 @@ namespace VDF.GUI.ViewModels {
 
 				long nonNegativeSize = Math.Max(0, size);
 				totalSize = checked(totalSize + nonNegativeSize);
-				metricTotals.TryGetValue(groupId, out long metricTotal);
-				metricTotals[groupId] = checked(metricTotal + nonNegativeSize);
-				if (!largestByGroup.TryGetValue(groupId, out long largest) || nonNegativeSize > largest)
-					largestByGroup[groupId] = nonNegativeSize;
+				// Keep the largest file. Each additional member increases savings
+				// by the smaller of its own size and the previous maximum.
+				savings = checked(savings + AddToSavings(largestByGroup, groupId, nonNegativeSize));
 				if (item.Checked) {
 					checkedCounts.TryGetValue(groupId, out int checkedCount);
 					checkedCounts[groupId] = checked(checkedCount + 1);
@@ -275,9 +275,6 @@ namespace VDF.GUI.ViewModels {
 				if (!string.IsNullOrEmpty(configuration.FilterByPath) &&
 					PathMatchesFilter(item.ItemInfo.Path, configuration.FilterByPath))
 					pathHits.Add(groupId);
-			}
-			foreach (var pair in groupStatistics) {
-				savings = checked(savings + metricTotals[pair.Key] - largestByGroup[pair.Key]);
 			}
 
 			var groupsWithCheckedItems = checkedCounts.Keys.ToHashSet();
@@ -306,23 +303,24 @@ namespace VDF.GUI.ViewModels {
 			}
 			// Detached imported rows can be wired before publication. ReactiveObject's
 			// event subscription is thread-safe; callbacks ignore rows until activated.
-			foreach (var item in itemSnapshot) {
+			PropertyChangedEventHandler onChanged = DuplicateItemVM_PropertyChanged;
+			foreach (var item in source) {
 				if (reusedItems?.Contains(item) == true) continue;
-				item.PropertyChanged -= DuplicateItemVM_PropertyChanged;
-				item.PropertyChanged += DuplicateItemVM_PropertyChanged;
+				item.PropertyChanged -= onChanged;
+				item.PropertyChanged += onChanged;
 			}
 
 			long potentialSavings = savings;
 			return new PreparedDuplicatesView {
 				Source = source,
-				Members = new HashSet<DuplicateItemVM>(itemSnapshot, ReferenceEqualityComparer.Instance),
+				Members = new HashSet<DuplicateItemVM>(source, ReferenceEqualityComparer.Instance),
 				View = preparedView,
 				State = state,
 				GroupStatistics = groupStatistics,
 				RowsByGroup = rowsByGroup,
 				CheckedCounts = checkedCounts,
 				GroupsWithPathHit = pathHits,
-				ItemCount = itemSnapshot.Length,
+				ItemCount = source.Count,
 				CheckedCount = checkedCounts.Values.Sum(),
 				CheckedSize = checkedSize,
 				GroupCount = groupStatistics.Count,
@@ -333,6 +331,12 @@ namespace VDF.GUI.ViewModels {
 				CheckedVersion = selectionVersion,
 				OrderedGrouping = orderedGrouping
 			};
+		}
+
+		internal static long AddToSavings(Dictionary<Guid, long> largestByGroup, Guid groupId, long nonNegativeSize) {
+			if (!largestByGroup.TryGetValue(groupId, out long largest) || nonNegativeSize > largest)
+				largestByGroup[groupId] = nonNegativeSize;
+			return Math.Min(nonNegativeSize, largest);
 		}
 
 		bool PreparedViewIsCurrent(PreparedDuplicatesView prepared) =>

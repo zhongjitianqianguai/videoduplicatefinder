@@ -27,9 +27,12 @@ using VDF.GUI.ViewModels;
 
 namespace VDF.GUI.Data {
 	internal sealed partial class DiskResultIndex {
+		internal enum DeltaStage { Rows, Attachments, Index }
+
 		internal void StageDelta(string sourcePackage, string stagedPackage, string stagedIndex, string newPolicyKey,
 			IReadOnlySet<Guid> replacedGroups, Func<Guid, IEnumerable<DuplicateItemVM>> replacements,
-			IEnumerable<DuplicateItemVM> appendedRows, Action<ZipArchive>? writeExtras, CancellationToken token) {
+			IEnumerable<DuplicateItemVM> appendedRows, Action<ZipArchive>? writeExtras, CancellationToken token,
+			Action<DeltaStage, long>? progress = null, Action<bool>? pauseChanged = null) {
 			bool ownsPackage = false, ownsIndex = false;
 			try {
 				using var output = new FileStream(stagedPackage, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 131072);
@@ -37,9 +40,14 @@ namespace VDF.GUI.Data {
 				using (File.Open(stagedIndex, FileMode.CreateNew, FileAccess.Write)) { }
 				ownsIndex = true;
 				using var db = OpenConnection(stagedIndex, create: false);
-				using var pressure = new IndexBuildPressure(stagedIndex);
-				using var budget = new IndexIoBudget(token, pressure);
+				using var pressure = new IndexBuildPressure(stagedIndex) { PauseChanged = pauseChanged };
+				// The archive, old index and replacement index all contribute to the
+				// process I/O counter, including cached reads. Use the interactive
+				// update budget while retaining disk, memory and shell backoff.
+				using var budget = IndexIoBudget.ForIndexUpdate(token, pressure);
 				using var sqliteBudget = budget.AttachSqliteProgressHandler(db);
+				progress?.Invoke(DeltaStage.Rows, 0);
+				token.ThrowIfCancellationRequested();
 				using var tx = db.BeginTransaction();
 				CreateResultTables(db, tx);
 				long count = 0;
@@ -59,7 +67,7 @@ namespace VDF.GUI.Data {
 							""";
 						foreach (string name in new[] {"$g","$p","$c","$i","$s","$b","$d","$r","$t","$o","$n","$crc"})
 							insert.Parameters.Add(new SqliteParameter { ParameterName = name });
-						void Write(byte[] bytes) {
+						void Write(ReadOnlySpan<byte> bytes) {
 							if ((count & 127) == 0) budget.Checkpoint();
 							if (count++ > 0) { stream.WriteByte((byte)','); offset++; }
 							insert.Parameters[9].Value = offset;
@@ -84,29 +92,41 @@ namespace VDF.GUI.Data {
 							Write(JsonSerializer.SerializeToUtf8Bytes(item, GuiJsonFieldsContext.Default.DuplicateItemVM));
 						}
 						var emitted = new HashSet<Guid>();
+						var scratch = new byte[64 * 1024];
+						long visited = 0;
 						using var exclusions = ReadExternalExclusions().GetEnumerator();
 						bool more = exclusions.MoveNext();
 						using var query = Connection.CreateCommand();
 						query.CommandText = $"SELECT group_id,path,checked,image,similarity,size,duration,resolution,created,payload,source_offset,source_length,source_crc,id FROM rows r WHERE {LocalRetentionTest} ORDER BY id";
 						using var reader = query.ExecuteReader();
 						while (reader.Read()) {
+							if ((++visited & 4095) == 0) {
+								budget.Checkpoint();
+								progress?.Invoke(DeltaStage.Rows, visited);
+							}
 							token.ThrowIfCancellationRequested();
 							long id = reader.GetInt64(13);
 							while (more && exclusions.Current < id) more = exclusions.MoveNext();
 							if (more && exclusions.Current == id) continue;
-							var group = new Guid(reader.GetFieldValue<byte[]>(0));
+							var groupBytes = reader.GetFieldValue<byte[]>(0);
+							var group = new Guid(groupBytes);
 							if (replacedGroups.Contains(group)) {
 								if (emitted.Add(group))
 									foreach (var row in replacements(group)) WriteItem(row);
 								continue;
 							}
-							for (int i = 0; i < 9; i++) insert.Parameters[i].Value = reader.GetValue(i);
-							byte[] raw = ReadPayload(reader, 9, 10, 11, 12);
-							Write(DeltaGroupPayload(raw, group));
+							insert.Parameters[0].Value = groupBytes;
+							for (int i = 1; i < 9; i++) insert.Parameters[i].Value = reader.GetValue(i);
+							// Write consumes the span synchronously. Only ordinary stored
+							// rows reuse scratch; large or embedded payloads stay intact.
+							byte[] raw = ReadPayload(reader, 9, 10, 11, 12, scratch, out int size);
+							Write(DeltaGroupPayload(raw.AsSpan(0, size), group));
 						}
 						foreach (var row in appendedRows) WriteItem(row);
 						stream.Write("]}"u8);
 					}
+					progress?.Invoke(DeltaStage.Attachments, count);
+					token.ThrowIfCancellationRequested();
 					using var input = new FileStream(sourcePackage, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
 					using var original = new ZipArchive(input, ZipArchiveMode.Read);
 					var buffer = new byte[131072];
@@ -115,7 +135,7 @@ namespace VDF.GUI.Data {
 						using var src = entry.Open();
 						using var dest = zip.CreateEntry(entry.FullName, entry.FullName == "thumbs.idx" ? CompressionLevel.Fastest : CompressionLevel.NoCompression).Open();
 						int read;
-						while ((read = src.Read(buffer)) > 0) { token.ThrowIfCancellationRequested(); dest.Write(buffer, 0, read); }
+						while ((read = src.Read(buffer)) > 0) { budget.Checkpoint(); dest.Write(buffer, 0, read); }
 					}
 					writeExtras?.Invoke(zip);
 				}
@@ -132,7 +152,9 @@ namespace VDF.GUI.Data {
 				meta.Parameters.AddWithValue("$schema", SchemaVersion);
 				meta.Parameters.AddWithValue("$policy", newPolicyKey);
 				meta.ExecuteNonQuery();
-				IndexResultTables(db, tx);
+				progress?.Invoke(DeltaStage.Index, count);
+				token.ThrowIfCancellationRequested();
+				sqliteBudget.Run(() => IndexResultTables(db, tx));
 				UpdateSavedSourceIdentity(db, tx, identity.EntryLength, identity.EntryCrc, identity.FileLength, identity.FileMtimeTicks, identity.EntryDataOffset, count, true);
 				token.ThrowIfCancellationRequested();
 				tx.Commit();
@@ -144,7 +166,7 @@ namespace VDF.GUI.Data {
 			}
 		}
 
-		static byte[] DeltaGroupPayload(byte[] raw, Guid group) {
+		static ReadOnlySpan<byte> DeltaGroupPayload(Span<byte> raw, Guid group) {
 			// An indexed projection may assign a different group than the original JSON.
 			var reader = new Utf8JsonReader(raw);
 			while (reader.Read()) {
@@ -156,7 +178,7 @@ namespace VDF.GUI.Data {
 					if (reader.TryGetGuid(out var original)) {
 						if (original == group) return raw;
 						if (reader.ValueSpan.Length == 36 && !reader.ValueIsEscaped) {
-							group.TryFormat(raw.AsSpan(checked((int)reader.TokenStartIndex + 1), 36), out _, "D");
+							group.TryFormat(raw.Slice(checked((int)reader.TokenStartIndex + 1), 36), out _, "D");
 							return raw;
 						}
 					}

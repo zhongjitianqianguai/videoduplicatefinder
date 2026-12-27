@@ -19,6 +19,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using VDF.Core;
+using VDF.Core.Utils;
 
 namespace VDF.GUI.Data {
 	internal sealed partial class DiskResultIndex {
@@ -48,19 +49,59 @@ namespace VDF.GUI.Data {
 			return (path ?? throw new InvalidDataException("Missing result path."), key);
 		}
 
-		internal static (long Removed, int Previews) CompactBackup(string package, DirectoryExtension policy, CancellationToken token) {
+		internal static (long Removed, int Previews) CompactBackup(string package, DirectoryExtension policy, CancellationToken token,
+			Action<long>? checkCapacity = null) {
 			if (!File.Exists(package)) return default;
 			var filter = new ScanEngine.LiveExclusions(policy.Rules);
 			var revision = ResultPackageRevision.Read(package);
+			if (revision.Generation == 0) {
+				checkCapacity?.Invoke(0);
+				return CompactSnapshot(package, package, policy, filter, revision, token);
+			}
+			// A generation change alone is not a reason to rewrite a large archive.
+			// Check logical rows, not stale rows superseded by later replacements.
+			using var snapshot = ResultDeltaLog.Open(package);
+			if (snapshot.Generation != revision.Generation) throw new IOException("Result generation changed before cleanup.");
+			var unused = new HashSet<string>(StringComparer.Ordinal);
+			long uncompressed = 0;
+			void Collect(ZipArchive zip) {
+				foreach (var entry in zip.Entries) uncompressed = checked(uncompressed + entry.Length);
+				DeltaPreviews.ReadIndex(zip, (key, _, _) => unused.Add(key), token);
+			}
+			bool excluded = false;
+			using (var original = ZipFile.OpenRead(package)) {
+				Collect(original);
+				foreach (string path in snapshot.Paths) {
+					using var segment = ZipFile.OpenRead(path);
+					Collect(segment);
+				}
+				foreach (var row in ResultDeltaReplay.ReadRows(original, snapshot, token)) {
+					var (path, key) = CleanupFields(row.Payload);
+					if (filter.MatchesFile(path)) { excluded = true; break; }
+					if (key != null) unused.Remove(key);
+				}
+			}
+			if (ResultPackageRevision.Read(package) != revision) throw new IOException("Result generation changed during cleanup.");
+			if (!excluded && unused.Count == 0) return default;
+			checkCapacity?.Invoke(checked(2 * uncompressed));
+			using var materialized = IncrementalStageFiles.Create(package, token);
+			ResultDeltaReplay.Materialize(package, snapshot, materialized.PackagePath, token);
+			// Release our reader lease before CommitReview retires this chain.
+			snapshot.Dispose();
+			return CompactSnapshot(materialized.PackagePath, package, policy, filter, revision, token);
+		}
+
+		static (long Removed, int Previews) CompactSnapshot(string sourcePackage, string package, DirectoryExtension policy,
+			ScanEngine.LiveExclusions filter, ResultPackageRevision revision, CancellationToken token) {
 			using var files = IncrementalStageFiles.Create(package, token);
 			long dropped = 0;
 			int discarded = 0;
 			var cuts = new List<Cut>();
 			SourceIdentity original;
-			using (var input = File.OpenRead(package))
+			using (var input = File.OpenRead(sourcePackage))
 			using (var zip = new ZipArchive(input, ZipArchiveMode.Read, leaveOpen: true)) {
 				var scan = zip.GetEntry("scan.json") ?? throw new InvalidDataException("Missing scan.json.");
-				original = ReadSourceIdentity(package, input, scan);
+				original = ReadSourceIdentity(sourcePackage, input, scan);
 				var thumbnails = zip.GetEntry("thumbs.idx");
 				var pack = zip.GetEntry("thumbs.pack");
 				if ((thumbnails == null) != (pack == null)) throw new InvalidDataException("Incomplete preview storage.");
@@ -152,9 +193,11 @@ namespace VDF.GUI.Data {
 			}
 			string cache = package + ".browse.sqlite";
 			var fresh = ResultPackageRevision.Read(files.PackagePath);
-			if (fresh.ScanBytes != revision.ScanBytes - (cuts.Count == 0 ? 0 : cuts[^1].Total))
+			if (fresh.ScanBytes != original.EntryLength - (cuts.Count == 0 ? 0 : cuts[^1].Total))
 				throw new InvalidDataException("Unexpected compacted result length.");
-			bool rebound = RebaseCompactedCache(cache, original, files, cuts, policy, token);
+			// Replaying replacements changes source offsets across the entire base.
+			// Its previous generation's index must be rebuilt, never rebased by cuts.
+			bool rebound = revision.Generation == 0 && RebaseCompactedCache(cache, original, files, cuts, policy, token);
 			files.RecordCommitIntent(revision, fresh);
 			revision.CommitReview(files.PackagePath, package, beforeReplace: () => {
 				if (!CanReplaceCache(cache)) throw new IOException("Results are still in use.");

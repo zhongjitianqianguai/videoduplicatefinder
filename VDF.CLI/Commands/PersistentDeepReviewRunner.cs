@@ -58,7 +58,7 @@ namespace VDF.CLI.Commands {
 			string filesCheckpoint = Path.Combine(plan.OutputDirectory.FullName, FilesCheckpointName);
 			string pairsCheckpoint = Path.Combine(plan.OutputDirectory.FullName, PairsCheckpointName);
 			string manifestPath = Path.Combine(plan.OutputDirectory.FullName, ManifestFileName);
-			string inputHash = await ComputeSha256Async(plan.Input.FullName, cancellationToken);
+			string inputHash = await ComputePackageSha256Async(plan, cancellationToken);
 			string sourceBlacklistPath = Path.Combine(
 				plan.Input.DirectoryName ?? string.Empty, BlacklistFileName);
 			string sourceBlacklistHash = File.Exists(sourceBlacklistPath)
@@ -365,7 +365,7 @@ namespace VDF.CLI.Commands {
 				: "incomplete";
 			await WriteManifestAsync(manifestPath, manifest, cancellationToken);
 
-			string finalInputHash = await ComputeSha256Async(plan.Input.FullName, cancellationToken);
+			string finalInputHash = await ComputePackageSha256Async(plan, cancellationToken);
 			string finalSourceBlacklistHash = File.Exists(sourceBlacklistPath)
 				? await ComputeSha256Async(sourceBlacklistPath, cancellationToken)
 				: "MISSING";
@@ -378,8 +378,6 @@ namespace VDF.CLI.Commands {
 				return 1;
 			}
 
-			ScanResultsPackage package = await ScanResultsPackageReader.ReadAsync(plan.Input, cancellationToken);
-			var (retained, _, _, _) = ResolveFalsePositivePairsCommand.Recluster(package.ResultItems, exclusions);
 			string reviewedPackagePath = Path.Combine(plan.OutputDirectory.FullName, ReviewedPackageName);
 			string reviewedPackageTempPath = Path.Combine(plan.OutputDirectory.FullName,
 				$".{ReviewedPackageName}.{Guid.NewGuid():N}.tmp");
@@ -398,17 +396,21 @@ namespace VDF.CLI.Commands {
 			if (File.Exists(aiReportPath))
 				additionalFiles["review/ai-review-v16.csv"] = aiReportPath;
 			try {
+				PackageRows.CheckDestination(plan.Input, reviewedPackagePath);
+				using var package = new PackageRows(plan.Input, cancellationToken);
+				package.Index();
+				var retained = ResolveFalsePositivePairsCommand.Recluster(package, exclusions, new(), cancellationToken);
 				await ScanResultsPackageReader.WriteUpdatedItemsAsync(
 					plan.Input, new FileInfo(reviewedPackageTempPath), package.Version, retained,
-					cancellationToken, additionalFiles);
-				string postBuildInputHash = await ComputeSha256Async(plan.Input.FullName, cancellationToken);
+					cancellationToken, additionalFiles, expectedGeneration: package.Generation);
+				string postBuildInputHash = await ComputePackageSha256Async(plan, cancellationToken);
 				if (!postBuildInputHash.Equals(inputHash, StringComparison.OrdinalIgnoreCase))
 					throw new InvalidDataException("The source package changed while the reviewed ZIP was being built.");
 				await ValidateZipAsync(reviewedPackageTempPath,
-					package.HasThumbnailIndex || package.ThumbnailBytes > 0, cancellationToken);
+					package.HasThumbnails, cancellationToken);
 				File.Move(reviewedPackageTempPath, reviewedPackagePath, overwrite: true);
 			}
-			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) {
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) {
 				manifest.Status = "package_failed";
 				await WriteManifestAsync(manifestPath, manifest, cancellationToken);
 				Console.Error.WriteLine($"Reviewed package was not published: {ex.Message}");
@@ -961,6 +963,24 @@ namespace VDF.CLI.Commands {
 				if (!names.Contains(required))
 					throw new InvalidDataException($"Required ZIP entry is missing: {required}");
 			}
+		}
+
+		internal static async Task<string> ComputePackageSha256Async(DeepReviewPlan plan, CancellationToken token) {
+			string path = plan.Input.FullName;
+			using var snapshot = ResultDeltaLog.Open(path);
+			if (plan.InputGeneration is { } expected && expected != snapshot.Generation)
+				throw new IOException("The review input changed after the inventory was built.");
+			string source = await ComputeSha256Async(path, token);
+			if (snapshot.Generation == 0) return source;
+			using var chain = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+			chain.AppendData(Convert.FromHexString(source));
+			foreach (string segment in snapshot.Paths)
+				chain.AppendData(Convert.FromHexString(await ComputeSha256Async(segment, token)));
+			snapshot.Verify(token);
+			using var current = ResultDeltaLog.Open(path);
+			if (current.Generation != snapshot.Generation)
+				throw new IOException("The result delta chain changed during review.");
+			return Convert.ToHexString(chain.GetHashAndReset());
 		}
 
 		static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken) {

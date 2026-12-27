@@ -75,16 +75,19 @@ namespace VDF.CLI.Commands {
 					return 1;
 				}
 
-				ScanResultsPackage package;
+				DeepReviewInventory inventory;
+				long generation;
 				try {
-					package = await ScanResultsPackageReader.ReadAsync(input, ct);
+					using var package = new PackageRows(input, ct);
+					var (totalGroups, videos) = package.ReadVideos();
+					generation = package.Generation;
+					inventory = BuildInventory(videos.Select(row => row.ItemInfo!), totalGroups);
 				}
 				catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) {
 					Console.Error.WriteLine($"Error reading package: {ex.Message}");
 					return 1;
 				}
 
-				DeepReviewInventory inventory = BuildInventory(package.Items);
 				WriteInventory(inventory, dryRun);
 				if (dryRun) {
 					Console.Error.WriteLine("Dry run complete: only ZIP metadata was read; media paths were not checked and no directory was created.");
@@ -92,13 +95,13 @@ namespace VDF.CLI.Commands {
 				}
 
 				var plan = new DeepReviewPlan(input, outputDirectory, workers,
-					InterleaveByStorage(inventory.Candidates), decisionStore, featureCacheDirectory);
+					InterleaveByStorage(inventory.Candidates), decisionStore, featureCacheDirectory, generation);
 				return await runner.RunAsync(plan, ct);
 			});
 			return command;
 		}
 
-		internal static DeepReviewInventory BuildInventory(IEnumerable<DuplicateItem> sourceItems) {
+		internal static DeepReviewInventory BuildInventory(IEnumerable<DuplicateItem> sourceItems, int? totalGroups = null) {
 			var items = sourceItems.ToList();
 			var candidates = CollectCandidatePairs(items);
 			var uniquePaths = candidates
@@ -112,7 +115,7 @@ namespace VDF.CLI.Commands {
 				.Count(group => group.Select(item => item.Path)
 					.Distinct(PathComparer.ForCurrentPlatform).Skip(1).Any());
 			return new DeepReviewInventory(
-				items.Select(item => item.GroupId).Distinct().Count(),
+				totalGroups ?? items.Select(item => item.GroupId).Distinct().Count(),
 				videoGroupCount,
 				uniquePaths.Count,
 				roots,
@@ -209,7 +212,8 @@ namespace VDF.CLI.Commands {
 		int Workers,
 		IReadOnlyList<DeepReviewPairCandidate> Candidates,
 		FileInfo? DecisionStore = null,
-		DirectoryInfo? FeatureCacheDirectory = null);
+		DirectoryInfo? FeatureCacheDirectory = null,
+		long? InputGeneration = null);
 
 	internal sealed record DeepReviewInventory(
 		int GroupCount,

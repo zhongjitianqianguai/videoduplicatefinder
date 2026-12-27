@@ -18,12 +18,12 @@ using System.IO.Compression;
 using System.Text.Json;
 using VDF.Core.Utils;
 using VDF.Core.ViewModels;
-using VDF.GUI.Data;
 
 namespace VDF.CLI.Output {
 	internal sealed class ScanResultsPackage {
 		public required string Path { get; init; }
 		public int Version { get; init; }
+		public long Generation { get; init; }
 		public required List<GuiScanResultItem> ResultItems { get; init; }
 		public required List<DuplicateItem> Items { get; init; }
 		public int CheckedCount { get; init; }
@@ -36,17 +36,16 @@ namespace VDF.CLI.Output {
 		// Group IDs can be interleaved. Stream through the end (including validation
 		// of trailing JSON), retaining either the selected rows or one summary per ID.
 		internal static (List<GuiScanResultItem> Rows, List<ScanResultGroupSummary> Groups, int TotalGroups,
-			int ItemCount, HashSet<string>? Paths) ReadGroups(
+			int ItemCount, HashSet<string>? Paths, long Generation) ReadGroups(
 			FileInfo input, Guid? groupId, int limit, bool checkPaths, CancellationToken ct) {
 			using var archive = ZipFile.OpenRead(input.FullName);
-			var jsonEntry = archive.GetEntry("scan.json") ??
-				throw new InvalidDataException("The package does not contain scan.json.");
-			using var source = jsonEntry.Open();
+			using var snapshot = ResultDeltaLog.Open(input.FullName);
 			var summaries = new Dictionary<Guid, ScanResultGroupSummary>();
 			var rows = new List<GuiScanResultItem>();
 			var paths = checkPaths ? new HashSet<string>(PathComparer.ForCurrentPlatform) : null;
 			int count = 0;
-			foreach (byte[] payload in ScanResultRowReader.ReadRows(source, ct)) {
+			foreach (var sourceRow in ResultDeltaReplay.ReadRows(archive, snapshot, ct)) {
+				var payload = sourceRow.Payload;
 				var row = JsonSerializer.Deserialize(payload, CliJsonContext.Default.GroupQueryRow);
 				if (row.ItemInfo is not { } item || groupId != null && item.GroupId != groupId) continue;
 				count++;
@@ -73,62 +72,30 @@ namespace VDF.CLI.Output {
 				.Take(limit).ToList();
 			foreach (var summary in groups)
 				summary.AverageSimilarity = (float)(summary.AverageSimilarity / summary.ItemCount);
-			return (rows, groups, summaries.Count, count, paths);
+			return (rows, groups, summaries.Count, count, paths, snapshot.Generation);
 		}
 
-		public static async Task<ScanResultsPackage> ReadAsync(FileInfo input, CancellationToken ct = default) {
-			if (!input.Exists)
-				throw new FileNotFoundException("Scan-results package not found.", input.FullName);
+		public static Task<ScanResultsPackage> ReadAsync(FileInfo input, CancellationToken ct = default) {
+			using var source = new PackageRows(input, ct);
+			var rows = source.ReadRows().ToList();
+			return Task.FromResult(new ScanResultsPackage {
+				Path = input.FullName, Version = source.Version, Generation = source.Generation,
+				ResultItems = rows, Items = rows.Where(row => row.ItemInfo != null).Select(row => row.ItemInfo!).ToList(),
+				CheckedCount = rows.Count(row => row.ItemInfo != null && row.Checked),
+				ScanJsonBytes = source.JsonSize, ThumbnailBytes = source.ThumbnailBytes,
+				HasThumbnailIndex = source.HasThumbnailIndex
+			});
+		}
 
-			using var archive = ZipFile.OpenRead(input.FullName);
-			var jsonEntry = archive.GetEntry("scan.json") ??
-				throw new InvalidDataException("The package does not contain scan.json.");
-
-			int firstToken;
-			await using (var tokenStream = jsonEntry.Open())
-				firstToken = await ReadFirstJsonTokenAsync(tokenStream, ct);
-
-			int version;
-			List<GuiScanResultItem> wrappedItems;
-			await using (var jsonStream = jsonEntry.Open()) {
-				if (firstToken == '{') {
-					var envelope = await JsonSerializer.DeserializeAsync(
-						jsonStream, CliJsonContext.Default.GuiScanResultsEnvelope, ct) ??
-						throw new JsonException("scan.json contains an empty envelope.");
-					version = envelope.Version;
-					wrappedItems = envelope.Items;
-				}
-				else if (firstToken == '[') {
-					version = 0;
-					wrappedItems = await JsonSerializer.DeserializeAsync(
-						jsonStream, CliJsonContext.Default.ListGuiScanResultItem, ct) ?? new();
-				}
-				else {
-					throw new JsonException("scan.json must contain an object or an array.");
-				}
-			}
-
-			var items = wrappedItems
-				.Where(item => item.ItemInfo != null)
-				.Select(item => item.ItemInfo!)
-				.ToList();
-
-			return new ScanResultsPackage {
-				Path = input.FullName,
-				Version = version,
-				ResultItems = wrappedItems,
-				Items = items,
-				CheckedCount = wrappedItems.Count(item => item.ItemInfo != null && item.Checked),
-				ScanJsonBytes = jsonEntry.Length,
-				ThumbnailBytes = archive.GetEntry("thumbs.pack")?.Length ?? 0,
-				HasThumbnailIndex = archive.GetEntry("thumbs.idx") != null
-			};
+		static void CheckGeneration(long? expected, ResultDeltaLog snapshot) {
+			if (expected.HasValue && snapshot.Generation != expected.Value)
+				throw new IOException("The result delta chain changed during the operation.");
 		}
 
 		public static async Task WriteUpdatedItemsAsync(
-			FileInfo input, FileInfo output, int version, List<GuiScanResultItem> items,
+			FileInfo input, FileInfo output, int version, IEnumerable<GuiScanResultItem> items,
 			CancellationToken ct = default,
-			IReadOnlyDictionary<string, string>? additionalFiles = null) {
+			IReadOnlyDictionary<string, string>? additionalFiles = null, long? expectedGeneration = null) {
 			if (!input.Exists)
 				throw new FileNotFoundException("Scan-results package not found.", input.FullName);
 			if (output.Exists)
@@ -139,17 +106,34 @@ namespace VDF.CLI.Output {
 			string tempPath = Path.Combine(outputDirectory, $".{output.Name}.{Guid.NewGuid():N}.tmp");
 			try {
 				using var sourceZip = ZipFile.OpenRead(input.FullName);
+				using var snapshot = ResultDeltaLog.Open(input.FullName);
+				CheckGeneration(expectedGeneration, snapshot);
 				await using (var outputStream = new FileStream(
 					tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true)) {
 					using var destinationZip = new ZipArchive(outputStream, ZipArchiveMode.Create, leaveOpen: true);
 					var scanEntry = destinationZip.CreateEntry("scan.json", CompressionLevel.NoCompression);
-					await using (var scanStream = scanEntry.Open())
-						await JsonSerializer.SerializeAsync(scanStream, new GuiScanResultsEnvelope {
-							Version = Math.Max(1, version),
-							Items = items
-						}, GuiPackageJsonContext.Default.GuiScanResultsEnvelope, ct);
+					await using (var scanStream = scanEntry.Open()) {
+						using var writer = new Utf8JsonWriter(scanStream);
+						writer.WriteStartObject();
+						writer.WriteNumber("version", Math.Max(1, version));
+						writer.WriteStartArray("items");
+						foreach (var item in items) {
+							ct.ThrowIfCancellationRequested();
+							JsonSerializer.Serialize(writer, item, GuiPackageJsonContext.Default.GuiScanResultItem);
+							if (writer.BytesPending >= 128 * 1024) await writer.FlushAsync(ct);
+						}
+						writer.WriteEndArray();
+						writer.WriteEndObject();
+						await writer.FlushAsync(ct);
+					}
 
 					var replacementEntries = additionalFiles?.Keys.ToHashSet(StringComparer.Ordinal) ?? new();
+					if (snapshot.Generation != 0) {
+						if (replacementEntries.Contains("thumbs.idx") || replacementEntries.Contains("thumbs.pack"))
+							throw new InvalidDataException("Cannot replace the merged thumbnail directory.");
+						DeltaPreviews.WriteMerged(sourceZip, snapshot.Paths, destinationZip, ct);
+						replacementEntries.UnionWith(["thumbs.idx", "thumbs.pack"]);
+					}
 					foreach (var sourceEntry in sourceZip.Entries.Where(entry =>
 						entry.FullName != "scan.json" && !replacementEntries.Contains(entry.FullName))) {
 						ct.ThrowIfCancellationRequested();
@@ -172,7 +156,12 @@ namespace VDF.CLI.Output {
 						}
 					}
 				}
+				snapshot.Verify(ct);
+				using var current = ResultDeltaLog.Open(input.FullName);
+				CheckGeneration(snapshot.Generation, current);
+				ct.ThrowIfCancellationRequested();
 				File.Move(tempPath, output.FullName, false);
+				output.Refresh();
 			}
 			catch {
 				try { File.Delete(tempPath); } catch { }
@@ -183,10 +172,10 @@ namespace VDF.CLI.Output {
 		public static Task<ThumbnailExtractionResult> ExtractGroupThumbnailsAsync(
 			FileInfo input, ScanResultsPackage package, Guid groupId, DirectoryInfo outputDirectory,
 			CancellationToken ct = default) =>
-			ExtractGroupThumbnailsAsync(input, package.ResultItems, groupId, outputDirectory, ct);
+			ExtractGroupThumbnailsAsync(input, package.ResultItems, groupId, outputDirectory, ct, package.Generation);
 
 		internal static async Task<ThumbnailExtractionResult> ExtractGroupThumbnailsAsync(
-			FileInfo input, List<GuiScanResultItem> rows, Guid groupId, DirectoryInfo outputDirectory, CancellationToken ct) {
+			FileInfo input, List<GuiScanResultItem> rows, Guid groupId, DirectoryInfo outputDirectory, CancellationToken ct, long? expectedGeneration = null) {
 			var groupItems = rows
 				.Where(item => item.ItemInfo?.GroupId == groupId)
 				.ToList();
@@ -198,42 +187,42 @@ namespace VDF.CLI.Output {
 			Directory.CreateDirectory(outputDirectory.FullName);
 
 			using var archive = ZipFile.OpenRead(input.FullName);
-			var indexEntry = archive.GetEntry("thumbs.idx") ??
-				throw new InvalidDataException("The package does not contain thumbs.idx.");
-			var packEntry = archive.GetEntry("thumbs.pack") ??
-				throw new InvalidDataException("The package does not contain thumbs.pack.");
-
-			Dictionary<string, ThumbnailPackIndexEntry> index;
-			await using (var indexStream = indexEntry.Open()) {
-				index = await JsonSerializer.DeserializeAsync(
-					indexStream, CliJsonContext.Default.DictionaryStringThumbnailPackIndexEntry, ct) ?? new();
-			}
-
-			var requestedEntries = groupItems
-				.Select(item => item.ThumbnailKey)
-				.Where(key => !string.IsNullOrWhiteSpace(key) && index.ContainsKey(key))
-				.Select(key => key!)
-				.Distinct(StringComparer.Ordinal)
-				.Select(key => (Key: key, Entry: index[key]))
-				.OrderBy(item => item.Entry.Item1)
-				.ToList();
-
+			using var snapshot = ResultDeltaLog.Open(input.FullName);
+			CheckGeneration(expectedGeneration, snapshot);
+			var keys = groupItems.Select(row => row.ThumbnailKey).Where(key => !string.IsNullOrWhiteSpace(key))
+				.Select(key => key!).ToHashSet(StringComparer.Ordinal);
 			var thumbnailBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-			await using (var packStream = packEntry.Open()) {
-				long position = 0;
-				var skipBuffer = new byte[128 * 1024];
-				foreach (var requested in requestedEntries) {
-					ct.ThrowIfCancellationRequested();
-					long offset = requested.Entry.Item1;
-					int length = requested.Entry.Item2;
-					if (offset < position || length <= 0 || offset > packEntry.Length - length)
-						throw new InvalidDataException($"Invalid thumbnail index entry for key '{requested.Key}'.");
+			bool foundDirectory = false;
+			// Newer keys supersede earlier entries. Only read requested thumbnails.
+			for (int i = snapshot.Paths.Count - 1; i >= 0; i--) {
+				using var delta = ZipFile.OpenRead(snapshot.Paths[i]);
+				await ReadPreviews(delta);
+			}
+			await ReadPreviews(archive);
+			if (!foundDirectory) throw new InvalidDataException("The package does not contain thumbs.idx.");
+			snapshot.Verify(ct);
 
+			async Task ReadPreviews(ZipArchive zip) {
+				var locations = new Dictionary<string, (long Offset, int Length)>(StringComparer.Ordinal);
+				DeltaPreviews.ReadIndex(zip, (key, offset, length) => {
+					if (keys.Contains(key) && !thumbnailBytes.ContainsKey(key)) locations[key] = (offset, length);
+				}, ct);
+				if (zip.GetEntry("thumbs.pack") is not { } pack) return;
+				foundDirectory = true;
+				if (locations.Count == 0) return;
+				await using var packStream = pack.Open();
+				var skipBuffer = new byte[128 * 1024];
+				long position = 0;
+				foreach (var requested in locations.GroupBy(entry => entry.Value).OrderBy(group => group.Key.Offset)) {
+					ct.ThrowIfCancellationRequested();
+					var (offset, length) = requested.Key;
+					if (offset < position || length <= 0 || offset > pack.Length - length)
+						throw new InvalidDataException("Invalid thumbnail index range.");
 					position += await SkipExactlyAsync(packStream, offset - position, skipBuffer, ct);
 					var bytes = new byte[length];
 					await packStream.ReadExactlyAsync(bytes, ct);
 					position += length;
-					thumbnailBytes[requested.Key] = bytes;
+					foreach (var entry in requested) thumbnailBytes[entry.Key] = bytes;
 				}
 			}
 
@@ -292,23 +281,6 @@ namespace VDF.CLI.Output {
 			return ".bin";
 		}
 
-		static async Task<int> ReadFirstJsonTokenAsync(Stream stream, CancellationToken ct) {
-			var buffer = new byte[4096];
-			while (true) {
-				int read = await stream.ReadAsync(buffer, ct);
-				if (read == 0)
-					throw new JsonException("scan.json is empty.");
-				for (int i = 0; i < read; i++) {
-					byte b = buffer[i];
-					if (b == 0xEF && i + 2 < read && buffer[i + 1] == 0xBB && buffer[i + 2] == 0xBF) {
-						i += 2;
-						continue;
-					}
-					if (!char.IsWhiteSpace((char)b))
-						return b;
-				}
-			}
-		}
 	}
 
 	internal sealed record ThumbnailExtractionResult(

@@ -99,7 +99,8 @@ namespace VDF.Core.ViewModels {
 		public Guid GroupId { get; set; }
 		/// <summary>Encoded thumbnails (JPEG bytes; or the shared placeholder bytes when extraction failed).</summary>
 		[JsonIgnore]
-		public List<byte[]> ImageList { get; private set; } = new List<byte[]>();
+		public List<byte[]> ImageList { get => imageList ??= []; private set => imageList = value; }
+		List<byte[]>? imageList;
 		/// <summary>
 		/// ThumbnailMaxWidth setting in effect when <see cref="ImageList"/> was extracted.
 		/// 0 = unknown (older backups) or placeholder-only. Lets explicit thumbnail reloads
@@ -107,7 +108,8 @@ namespace VDF.Core.ViewModels {
 		/// </summary>
 		public int ThumbnailWidth { get; set; }
 		[JsonInclude]
-		public List<TimeSpan> ThumbnailTimestamps { get; set; } = new List<TimeSpan>();
+		public List<TimeSpan> ThumbnailTimestamps { get => thumbnailTimestamps ??= []; set => thumbnailTimestamps = value; }
+		List<TimeSpan>? thumbnailTimestamps;
 		string _Path = string.Empty;
 		public string Path {
 			get => _Path;
@@ -233,12 +235,13 @@ namespace VDF.Core.ViewModels {
 		/// <summary>Creates a result-row copy for a compatible group that overlaps another group.</summary>
 		public DuplicateItem CloneForGroup(Guid groupId) {
 			var clone = (DuplicateItem)MemberwiseClone();
+			clone.DetachClonedObservers();
 			clone.GroupId = groupId;
 			// A row-level summary is scoped to its former group. The caller may reapply
 			// pair evidence after reclustering, but carrying the aggregate is misleading.
 			clone.ClearDeepReviewSummary();
-			clone.ImageList = new List<byte[]>(ImageList);
-			clone.ThumbnailTimestamps = new List<TimeSpan>(ThumbnailTimestamps);
+			clone.imageList = imageList is { Count: > 0 } ? new(imageList) : null;
+			clone.thumbnailTimestamps = thumbnailTimestamps is { Count: > 0 } ? new(thumbnailTimestamps) : null;
 			clone.ThumbnailsUpdated = null;
 			clone.HasPackedThumbnail = null;
 			clone.ThumbnailCancellation = default;
@@ -260,7 +263,7 @@ namespace VDF.Core.ViewModels {
 				callback?.Invoke();
 				// Retain the source frames for non-GUI consumers, placeholders and failed writes.
 				if (ThumbnailWidth > 0 && callback?.GetInvocationList().Length == 1 && HasPackedThumbnail?.Invoke() == true)
-					ImageList = [];
+					imageList = null;
 			}
 			finally { ThumbnailCancellation = default; }
 		}

@@ -15,7 +15,6 @@
 //
 
 using System.CommandLine;
-using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -74,52 +73,27 @@ namespace VDF.CLI.Commands {
 					return 1;
 				}
 
-				ScanResultsPackage package;
+				var counts = new SplitCounts();
+				bool existingOnly = parseResult.GetValue(existingOnlyOpt);
+				var existence = new Dictionary<string, bool>(PathComparer.ForCurrentPlatform);
+				int missingRows = 0;
+				bool Include(GuiScanResultItem row) {
+					string? path = row.ItemInfo?.Path;
+					if (string.IsNullOrWhiteSpace(path)) return true;
+					if (!existence.TryGetValue(path, out bool exists)) existence[path] = exists = File.Exists(path);
+					if (!exists) missingRows++;
+					return exists;
+				}
 				try {
-					package = await ScanResultsPackageReader.ReadAsync(input, ct);
-				}
-				catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) {
-					Console.Error.WriteLine($"Error reading scan-results package: {ex.Message}");
-					return 1;
-				}
-
-				IReadOnlyList<GuiScanResultItem> sourceItems = package.ResultItems;
-				ExistingItemsFilterResult? existingFilter = null;
-				if (parseResult.GetValue(existingOnlyOpt)) {
-					Console.Error.WriteLine("Checking each distinct result path once; this may take a while on network disks...");
-					existingFilter = FilterExisting(sourceItems, File.Exists);
-					sourceItems = existingFilter.Items;
-				}
-				var (retainedItems, groupsSplit, groupsRemoved, singletonItemsRemoved) = Recluster(sourceItems, pairs);
-				var envelope = new GuiScanResultsEnvelope {
-					Version = Math.Max(1, package.Version),
-					Items = retainedItems
-				};
-				string outputDirectory = output.DirectoryName ?? Directory.GetCurrentDirectory();
-				Directory.CreateDirectory(outputDirectory);
-				string tempPath = Path.Combine(outputDirectory, $".{output.Name}.{Guid.NewGuid():N}.tmp");
-				try {
-					using var sourceZip = ZipFile.OpenRead(input.FullName);
-					await using (var outputStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true)) {
-						using var destinationZip = new ZipArchive(outputStream, ZipArchiveMode.Create, leaveOpen: true);
-
-						var scanEntry = destinationZip.CreateEntry("scan.json", CompressionLevel.NoCompression);
-						await using (var scanStream = scanEntry.Open())
-							await JsonSerializer.SerializeAsync(scanStream, envelope, GuiPackageJsonContext.Default.GuiScanResultsEnvelope, ct);
-
-						foreach (var sourceEntry in sourceZip.Entries.Where(entry => entry.FullName != "scan.json")) {
-							ct.ThrowIfCancellationRequested();
-							var destinationEntry = destinationZip.CreateEntry(sourceEntry.FullName, CompressionLevel.NoCompression);
-							await using var sourceStream = sourceEntry.Open();
-							await using var destinationStream = destinationEntry.Open();
-							await sourceStream.CopyToAsync(destinationStream, ct);
-						}
-					}
-					File.Move(tempPath, output.FullName, false);
+					using var package = new PackageRows(input, ct);
+					if (existingOnly)
+						Console.Error.WriteLine("Checking each distinct result path once; this may take a while on network disks...");
+					package.Index(existingOnly ? Include : null);
+					await ScanResultsPackageReader.WriteUpdatedItemsAsync(input, output, package.Version,
+						Recluster(package, pairs, counts, ct), ct, expectedGeneration: package.Generation);
 				}
 				catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) {
-					try { File.Delete(tempPath); } catch { }
-					Console.Error.WriteLine($"Error writing pair-filtered package: {ex.Message}");
+					Console.Error.WriteLine($"Error processing pair-filtered package: {ex.Message}");
 					return 1;
 				}
 
@@ -134,18 +108,13 @@ namespace VDF.CLI.Commands {
 					Console.Error.WriteLine($"Pair blacklist: {merged.Count - before:N0} new pair(s) added to {targetPath}");
 				}
 
-				int retainedGroups = retainedItems
-					.Where(item => item.ItemInfo != null)
-					.Select(item => item.ItemInfo!.GroupId)
-					.Distinct()
-					.Count();
 				Console.Error.WriteLine($"Pair-filtered package written: {output.FullName}");
 				Console.Error.WriteLine($"Applied {pairs.Count:N0} explicit false-pair edge(s).");
-				if (existingFilter != null)
-					Console.Error.WriteLine($"Checked {existingFilter.PathsChecked:N0} distinct path(s); " +
-						$"filtered {existingFilter.MissingPaths:N0} missing path(s) from {existingFilter.RowsRemoved:N0} result row(s).");
-				Console.Error.WriteLine($"Split {groupsSplit:N0} mixed group(s), removed {groupsRemoved:N0} fully disconnected group(s) and {singletonItemsRemoved:N0} singleton item(s).");
-				Console.Error.WriteLine($"Retained {retainedGroups:N0} group(s), {retainedItems.Count:N0} item(s); thumbnail pack preserved.");
+				if (existingOnly)
+					Console.Error.WriteLine($"Checked {existence.Count:N0} distinct path(s); " +
+						$"filtered {existence.Count(entry => !entry.Value):N0} missing path(s) from {missingRows:N0} result row(s).");
+				Console.Error.WriteLine($"Split {counts.GroupsSplit:N0} mixed group(s), removed {counts.GroupsRemoved:N0} fully disconnected group(s) and {counts.SingletonItemsRemoved:N0} singleton item(s).");
+				Console.Error.WriteLine($"Retained {counts.RetainedGroups:N0} group(s), {counts.RetainedItems:N0} item(s); thumbnail pack preserved.");
 				return 0;
 			});
 
@@ -178,42 +147,53 @@ namespace VDF.CLI.Commands {
 		internal static (List<GuiScanResultItem> Items, int GroupsSplit, int GroupsRemoved, int SingletonItemsRemoved)
 			Recluster(IReadOnlyList<GuiScanResultItem> sourceItems, IReadOnlySet<PathPair> pairs) {
 
+			var counts = new SplitCounts();
 			var retained = sourceItems.Where(item => item.ItemInfo == null).ToList();
-			int groupsSplit = 0;
-			int groupsRemoved = 0;
-			int singletonItemsRemoved = 0;
-			foreach (var group in sourceItems.Where(item => item.ItemInfo != null).GroupBy(item => item.ItemInfo!.GroupId)) {
-				var items = group.ToList();
-				var paths = items.Select(item => item.ItemInfo!.Path).ToList();
-				var components = PairBlacklistFilter.ComputeCompatibleGroups(paths, pairs);
-				var retainedComponents = components.Where(component => component.Count >= 2).ToList();
-				if (retainedComponents.Count == 0) {
-					groupsRemoved++;
-					singletonItemsRemoved += items.Count;
+			foreach (var group in sourceItems.Where(item => item.ItemInfo != null).GroupBy(item => item.ItemInfo!.GroupId))
+				retained.AddRange(Split(group.Key, group.ToList(), pairs, counts, default));
+			return (retained, counts.GroupsSplit, counts.GroupsRemoved, counts.SingletonItemsRemoved);
+		}
+
+		internal sealed class SplitCounts {
+			internal int GroupsSplit, GroupsRemoved, SingletonItemsRemoved;
+			internal long RetainedGroups, RetainedItems;
+		}
+
+		internal static IEnumerable<GuiScanResultItem> Recluster(PackageRows package, IReadOnlySet<PathPair> pairs,
+				SplitCounts counts, CancellationToken token) {
+			foreach (var row in package.Ungrouped()) {
+				counts.RetainedItems++;
+				yield return row;
+			}
+			foreach (var id in package.GroupIds)
+				foreach (var item in Split(id, package.Group(id).ToList(), pairs, counts, token))
+					yield return item;
+		}
+
+		static IEnumerable<GuiScanResultItem> Split(Guid id, List<GuiScanResultItem> items,
+				IReadOnlySet<PathPair> pairs, SplitCounts counts, CancellationToken token) {
+			var paths = items.Select(item => item.ItemInfo!.Path).ToList();
+			bool hasGroup = false;
+			foreach (var component in PairBlacklistFilter.EnumerateCompatibleGroups(paths, pairs, token)) {
+				if (component.Count < 2) {
+					counts.SingletonItemsRemoved++;
 					continue;
 				}
-				bool unchanged = retainedComponents.Count == 1 && retainedComponents[0].Count == items.Count;
-				if (!unchanged)
-					groupsSplit++;
-				foreach (var component in retainedComponents) {
-					Guid componentId = unchanged
-						? group.Key
-						: CreateComponentGroupId(group.Key, component.Select(index => paths[index]));
-					foreach (int index in component) {
-						if (unchanged) {
-							retained.Add(items[index]);
-							continue;
-						}
-						retained.Add(new GuiScanResultItem {
-							ItemInfo = items[index].ItemInfo!.CloneForGroup(componentId),
-							ThumbnailKey = items[index].ThumbnailKey,
-							Checked = items[index].Checked
-						});
-					}
+				bool unchanged = component.Count == items.Count;
+				if (!hasGroup && !unchanged) counts.GroupsSplit++;
+				hasGroup = true;
+				counts.RetainedGroups++;
+				Guid componentId = unchanged ? id : CreateComponentGroupId(id, component.Select(index => paths[index]));
+				foreach (int index in component) {
+					counts.RetainedItems++;
+					yield return unchanged ? items[index] : new GuiScanResultItem {
+						ItemInfo = items[index].ItemInfo!.CloneForGroup(componentId),
+						ThumbnailKey = items[index].ThumbnailKey,
+						Checked = items[index].Checked
+					};
 				}
-				singletonItemsRemoved += components.Where(component => component.Count == 1).Sum(component => component.Count);
 			}
-			return (retained, groupsSplit, groupsRemoved, singletonItemsRemoved);
+			if (!hasGroup) counts.GroupsRemoved++;
 		}
 
 		static Guid CreateComponentGroupId(Guid originalGroupId, IEnumerable<string> paths) {

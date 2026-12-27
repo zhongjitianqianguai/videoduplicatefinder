@@ -44,11 +44,159 @@ namespace VDF.GUI.ViewModels {
 		IndexedResultsSession? indexedResults;
 		CancellationTokenSource? indexedRestoreCancellation;
 		bool publishingIndexedWindow;
-		Task<bool>? materializingIndexedResults;
+		async Task<T> ReadIndexedOperationAsync<T>(IndexedResultsSession session,
+			Func<IEnumerable<List<DuplicateItemVM>>, CancellationToken, T> read, bool onlyChecked = false) {
+			bool busy = IsBusy;
+			IsBusy = true;
+			var token = session.Lifetime.Token;
+			var query = CaptureIndexedQuery();
+			var checks = new Dictionary<long, bool>(session.CheckedEdits);
+			var edits = new Dictionary<long, DiskResultRowEdit>(session.EditedRows);
+			int version = checkedStateVersion;
+			session.PathScan?.Cancel();
+			try {
+				var result = await RunIndexedBulkAsync(session, () => read(
+					SelectionGroups(session.Index, query, edits, checks, token, onlyChecked), token));
+				if (session != indexedResults || version != checkedStateVersion || query != CaptureIndexedQuery())
+					throw new InvalidOperationException("The result list or selection changed. Please retry.");
+				return result;
+			}
+			finally {
+				IsBusy = busy;
+				StartIndexedPathsIfIdle(session);
+			}
+		}
+
+		async Task<List<DuplicateItemVM>> ReadCheckedItemsAsync(bool forDeletion, bool uniquePaths = false) {
+			if (indexedResults is not { } session)
+				return forDeletion ? CheckedItemsToDelete : uniquePaths
+					? Duplicates.Where(row => row.Checked).DistinctBy(row => row.ItemInfo.Path, PathComparer.ForCurrentPlatform).ToList()
+					: Duplicates.Where(row => row.Checked).ToList();
+			if (session.RefreshRequired) {
+				await QueryIndexedResultsAsync(session, false, session.Lifetime.Token, session.RemovedRows);
+				return [];
+			}
+			if (forDeletion && GetSelectedDuplicates() is { Count: > 1 } highlighted)
+				return highlighted.Where(row => row.Checked && row.IsVisibleInFilter).ToList();
+			try {
+				return await ReadIndexedOperationAsync(session, (groups, _) =>
+					CheckedOperationRows(groups, forDeletion, uniquePaths), onlyChecked: true);
+			}
+			catch (Exception ex) {
+				await MessageBoxService.Show(ex.Message);
+				return [];
+			}
+		}
+
+		internal static List<DuplicateItemVM> CheckedOperationRows(IEnumerable<List<DuplicateItemVM>> groups, bool forDeletion, bool uniquePaths = false) {
+			var rows = groups.SelectMany(group => group).Where(row => row.Checked && (!forDeletion || row.IsVisibleInFilter));
+			if (!forDeletion && !uniquePaths) return rows.OrderBy(row => row.IndexedResultId).ToList();
+			// Only one physical operation per path. The original order determines
+			// the keeper group when the same file occurs in multiple groups.
+			var first = new Dictionary<string, DuplicateItemVM>(PathComparer.ForCurrentPlatform);
+			foreach (var row in rows)
+				if (!first.TryGetValue(row.ItemInfo.Path, out var old) || old.IndexedResultId > row.IndexedResultId)
+					first[row.ItemInfo.Path] = row;
+			return first.Values.OrderBy(row => row.IndexedResultId).ToList();
+		}
+
+		async Task LoadIndexedCheckedThumbnailsAsync(IndexedResultsSession session) {
+			try {
+				await ReadIndexedOperationAsync(session, (groups, token) => {
+					foreach (var batch in groups.SelectMany(g => g).Where(r => r.Checked).Chunk(256)) {
+						token.ThrowIfCancellationRequested();
+						Scanner.RetrieveThumbnailsForItems(batch.Select(row => row.ItemInfo), token).GetAwaiter().GetResult();
+						Dispatcher.UIThread.Invoke(() => {
+							if (session != indexedResults) return;
+							foreach (var item in batch) RememberIndexedThumbnail(session, item);
+						});
+					}
+					return true;
+				}, onlyChecked: true);
+			}
+			catch (OperationCanceledException) { }
+			catch (Exception ex) { await MessageBoxService.Show(ex.Message); }
+		}
+
+		async Task RemoveDeletedIndexedPathsAsync(IndexedResultsSession session, HashSet<string> deleted,
+			HashSet<string> failed, bool excludeHardLinks) {
+			session.PendingQuery?.Cancel();
+			session.PathScan?.Cancel();
+			var remove = await RunIndexedBulkAsync(session, () =>
+				session.Index.DeletionIds(deleted, failed, excludeHardLinks, session.Lifetime.Token));
+			remove.UnionWith(session.RemovedRows);
+			if (_FilterGroupsWithCheckedItems) {
+				_FilterGroupsWithCheckedItems = false;
+				this.RaisePropertyChanged(nameof(FilterGroupsWithCheckedItems));
+			}
+			await QueryIndexedResultsAsync(session, false, session.Lifetime.Token, remove);
+			if (!ReferenceEquals(session.RemovedRows, remove))
+				throw new IOException("The list could not be refreshed after the file operation.");
+		}
+
+		async Task EnsurePrivateIndexAsync(IndexedResultsSession session) {
+			if (session != indexedResults || session.RefreshRequired)
+				throw new IOException("Refresh the results before editing.");
+			if (session.PrivateIndex != null) return;
+			string path = Path.Combine(TempDirectory!.Path, $"edit-{Guid.NewGuid():N}.sqlite");
+			await RunIndexedBulkAsync(session, () => {
+				session.Index.ForkForEditing(path);
+				return true;
+			});
+			session.PrivateIndex = path;
+		}
+
+		async Task EditIndexedRowsAsync(IndexedResultsSession session,
+			IReadOnlyDictionary<string, string>? moves = null, IEnumerable<(long, string)>? copies = null,
+			Guid? replaceGroup = null, List<DuplicateItemVM>? replacement = null) {
+			session.PendingQuery?.Cancel();
+			session.PathScan?.Cancel();
+			await CancelAutomaticAiUpscaleDetection();
+			await EnsurePrivateIndexAsync(session);
+			var missing = copies == null ? null : new HashSet<string>(session.MissingPaths, StringComparer.Ordinal);
+			IEnumerable<(long, string)> TrackCopies() {
+				foreach (var row in copies!) {
+					missing!.Remove(row.Item2);
+					yield return row;
+				}
+			}
+			await RunIndexedBulkAsync(session, () => {
+				session.Index.EditPrivateIndex(session.PrivateIndex!, moves, copies == null ? null : TrackCopies(), replaceGroup, replacement, session.Lifetime.Token, session.StructuralGroups);
+				return true;
+			});
+			session.Source = session.Source with { IndexPath = session.PrivateIndex! };
+			session.StructureChanged = true;
+			session.RefreshRequired = true;
+			if (replaceGroup.HasValue) {
+				var invalid = Duplicates.Where(row => row.ItemInfo.GroupId == replaceGroup.Value)
+					.Select(row => row.IndexedResultId).ToHashSet();
+				foreach (long id in invalid) {
+					session.CheckedEdits.Remove(id);
+					session.EditedRows.Remove(id);
+					session.Selected.Remove(id);
+				}
+				selectionUndoStack.RemoveAll(step => step.Prune(invalid));
+			}
+			if (!session.PathsComplete) {
+				session.AfterPath = null;
+				session.CheckedPaths = 0;
+				session.MissingPaths.Clear();
+				session.PathsStopped = false;
+			}
+			if (moves != null) session.MissingPaths.ExceptWith(moves.Values);
+			if (missing != null) session.MissingPaths.IntersectWith(missing);
+			await QueryIndexedResultsAsync(session, false, session.Lifetime.Token, session.RemovedRows);
+			if (session.Index.DatabasePath != session.PrivateIndex || session.RefreshRequired)
+				throw new IOException("Failed to refresh edited results. Retry the view before saving.");
+		}
 
 		sealed class IndexedResultsSession(DiskResultIndex index, string packagePath, ResultPackageRevision revision, WorkerRequest source) {
 			public DiskResultIndex Index = index;
-			public readonly WorkerRequest Source = source;
+			public WorkerRequest Source = source;
+			public string? PrivateIndex;
+			public bool StructureChanged;
+			public HashSet<Guid> StructuralGroups = [];
+			public bool RefreshRequired;
 			public HashSet<PathPair> AppliedPairs = [];
 			public string AppliedGroupFingerprint = "";
 			public readonly SemaphoreSlim Remote = new(1, 1);
@@ -229,6 +377,8 @@ namespace VDF.GUI.ViewModels {
 				preserveBackupUntilResultsPublished = false;
 				Logger.Instance.Info($"Indexed results ready: rows={session.Index.Totals.Rows:N0}, " +
 					$"groups={session.Index.Totals.Groups:N0}, elapsed={timer.ElapsedMilliseconds:N0} ms.");
+				if (revision.Generation != 0)
+					Logger.Instance.TryInfo("当前自动备份包含增量。请保留同目录下的 .delta.head 与 .delta-*.zip，迁移或分享单文件请使用「导出扫描结果（含缩略图）」。");
 			}
 			catch (OperationCanceledException) when (token.IsCancellationRequested) { }
 			catch (Exception ex) {
@@ -255,8 +405,18 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		static ThumbPack OpenIndexedPreviews(string path, string folder, CancellationToken token,
-			Action<ZipArchive>? readManualImport = null) {
+			Action<ZipArchive>? readManualImport = null, ResultDeltaLog? manualSnapshot = null) {
 			using var budget = IndexIoBudget.ForResultRead(token);
+			using var indexedSnapshot = manualSnapshot == null ? ResultDeltaLog.Open(path) : null;
+			var snapshot = manualSnapshot ?? indexedSnapshot!;
+			ThumbPack Replay(ThumbPack pack) {
+				try {
+					if (manualSnapshot == null || snapshot.Generation != 0)
+						pack.ApplyDeltaEntries(snapshot.Paths, token);
+					return pack;
+				}
+				catch { pack.Dispose(); throw; }
+			}
 			var package = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
 			bool retained = false;
 			IndexedThumbnailDirectory? directory = null;
@@ -302,11 +462,11 @@ namespace VDF.GUI.ViewModels {
 						var provider = OpenPack();
 						provider.UseStoredPack(package, entry.DataOffset, entry.Length);
 						retained = true;
-						return provider;
+						return Replay(provider);
 					}
 					Extract(pack);
 				}
-				return OpenPack();
+				return Replay(OpenPack());
 			}
 			finally { directory?.Dispose(); if (!retained) package.Dispose(); }
 		}
@@ -463,8 +623,10 @@ namespace VDF.GUI.ViewModels {
 							session.Index = candidate;
 							candidate = previous;
 						}
+						session.RefreshRequired = false;
 						if (remove != null) session.RemovedRows = remove;
-						PruneSelectionHistory(selectionUndoStack, removed);
+					if (removed.Count != 0)
+						selectionUndoStack.RemoveAll(step => step.Prune(removed));
 						foreach (long id in removed) {
 							session.EditedRows.Remove(id);
 							session.CheckedEdits.Remove(id);
@@ -515,7 +677,8 @@ namespace VDF.GUI.ViewModels {
 			await session.Worker.WaitAsync(token);
 			try {
 				return await Task.Run(() => {
-					using var budget = writingArchive ? new IndexIoBudget(token) : IndexIoBudget.ForResultRead(token);
+					using var pressure = writingArchive ? new IndexBuildPressure(session.PackagePath) : null;
+					using var budget = pressure != null ? IndexIoBudget.ForIndexUpdate(token, pressure) : IndexIoBudget.ForResultRead(token);
 					using var sql = budget.AttachSqliteProgressHandler(session.Index.Connection);
 					T result = default!;
 					sql.Run(() => result = action());
@@ -776,71 +939,6 @@ namespace VDF.GUI.ViewModels {
 			}
 		}
 
-		async Task<bool> MaterializeIndexedResultsAsync() {
-			if (indexedResults is not { } session) return true;
-			if (materializingIndexedResults is { } pending) return await pending;
-			materializingIndexedResults = MaterializeIndexedResultsCoreAsync(session);
-			try { return await materializingIndexedResults; }
-			finally { materializingIndexedResults = null; }
-		}
-
-		async Task<bool> MaterializeIndexedResultsCoreAsync(IndexedResultsSession session) {
-			IsBusy = true;
-			IsBusyOverlayText = App.Lang["Busy.ImportScanResults"];
-			try {
-				session.PendingQuery?.Cancel();
-				session.PathScan?.Cancel();
-				await CancelAutomaticAiUpscaleDetection();
-				var live = Duplicates.ToDictionary(row => row.IndexedResultId);
-				var undo = selectionUndoStack.ToArray();
-				var selected = session.Selected.ToHashSet();
-				var previous = new HashSet<DuplicateItemVM>(Duplicates, ReferenceEqualityComparer.Instance);
-				var rowEdits = new Dictionary<long, DiskResultRowEdit>(session.EditedRows);
-				var checkedEdits = new Dictionary<long, bool>(session.CheckedEdits);
-				var config = CaptureViewConfiguration();
-				int collectionVersion = duplicatesCollectionVersion;
-				int selectionVersion = checkedStateVersion;
-				var prepared = await RunIndexedBulkAsync(session, () => {
-					var rows = new List<DuplicateItemVM>(checked((int)session.Index.Totals.Rows));
-					foreach (var (id, item) in session.Index.ReadAll(CancellationToken.None)) {
-						if (!live.TryGetValue(id, out var row)) {
-							row = item;
-							row.IndexedResultId = id;
-							ApplyIndexedEdits(row, rowEdits, checkedEdits);
-						}
-						rows.Add(row);
-					}
-					return BuildPreparedDuplicatesView(rows, config, collectionVersion, selectionVersion, previous);
-				});
-				if (!PreparedViewIsCurrent(prepared))
-					throw new InvalidOperationException("The result view changed while preparing the full operation.");
-				await EndIndexedResultsAsync();
-				var grid = GetDataGrid;
-				ReplaceDuplicatesCollection(prepared.Source, prepared.Members);
-				InstallPreparedView(prepared);
-				BindPreparedView(prepared, grid);
-				foreach (var row in prepared.Source.Where(row => selected.Contains(row.IndexedResultId)))
-					grid.SelectedItems?.Add(row);
-				selectionUndoStack.Clear();
-				if (undo.Length != 0) {
-					var byId = prepared.Source.ToDictionary(row => row.IndexedResultId);
-					foreach (var step in undo) {
-						var retained = step.Where(change => byId.ContainsKey(change.Id))
-							.Select(change => change with { Item = byId[change.Id] }).ToList();
-						if (retained.Count != 0) selectionUndoStack.Add(retained);
-					}
-				}
-				return true;
-			}
-			catch (Exception ex) {
-				Logger.Instance.Info($"Could not prepare all result rows: {ex}");
-				await MessageBoxService.Show(string.Format(App.Lang["Message.ImportScanResultsFailed"], ex.Message));
-				RefreshIndexedQuery();
-				return false;
-			}
-			finally { IsBusy = false; StartIndexedPathsIfIdle(session); }
-		}
-
 		static async Task<T> RunIndexedBulkAsync<T>(IndexedResultsSession session, Func<T> action, bool writingArchive = false) {
 			await session.Remote.WaitAsync(session.Lifetime.Token);
 			try { return await RunIndexedAsync(session, CancellationToken.None, action, writingArchive); }
@@ -867,7 +965,7 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		async Task<bool> SaveIndexedResultsOnExitAsync(IndexedResultsSession session) {
-			if ((session.EditedRows.Count != 0 || session.Index.HasPrunedRows) && SettingsFile.Instance.AskToSaveResultsOnExit) {
+			if ((session.StructureChanged || session.EditedRows.Count != 0 || session.Index.HasPrunedRows) && SettingsFile.Instance.AskToSaveResultsOnExit) {
 				var result = await MessageBoxService.Show(App.Lang["Message.SaveResultsPrompt"],
 					MessageBoxButtons.Yes | MessageBoxButtons.No | MessageBoxButtons.Cancel);
 				if (result == null || result == MessageBoxButtons.Cancel) return false;
@@ -877,7 +975,7 @@ namespace VDF.GUI.ViewModels {
 						selectionVersion != checkedStateVersion) return false;
 				}
 			}
-			else if (session.Index.HasPrunedRows && SettingsFile.Instance.BackupAfterListChanged &&
+			else if ((session.StructureChanged || session.Index.HasPrunedRows) && SettingsFile.Instance.BackupAfterListChanged &&
 				!await ExportIndexedResultsAsync(session, BackupScanResultsFile, includeThumbnails: true, pretty: false)) {
 				return false;
 			}
@@ -902,6 +1000,8 @@ namespace VDF.GUI.ViewModels {
 				bool savingReview = string.Equals(Path.GetFullPath(path), Path.GetFullPath(session.PackagePath), comparison);
 				if (savingReview && !includeThumbnails)
 					throw new IOException("Choose a separate file for the JSON export to keep the current result archive.");
+				if (session.RefreshRequired) throw new IOException("Refresh the edited view before saving.");
+				long boundary = provider?.CaptureDeltaBoundary() ?? 0;
 				bool savedPruning = false;
 				bool rebased = await RunIndexedBulkAsync(session, () => {
 					savedPruning = session.Index.HasPrunedRows;
@@ -920,6 +1020,13 @@ namespace VDF.GUI.ViewModels {
 								using var source = File.OpenRead(Path.Combine(provider.Folder, "thumbs.idx"));
 								source.CopyTo(destination);
 							}
+							using var original = ZipFile.OpenRead(session.PackagePath);
+							foreach (var attachment in original.Entries) {
+								if (attachment.FullName is "scan.json" or "thumbs.idx" or "thumbs.pack") continue;
+								using var from = attachment.Open();
+								using var to = zip.CreateEntry(attachment.FullName, CompressionLevel.Fastest).Open();
+								from.CopyTo(to);
+							}
 						}
 						else WriteIndexedRows(stream, session.Index, rowEdits, checkedEdits, pretty);
 						stream.Flush(flushToDisk: true);
@@ -936,10 +1043,14 @@ namespace VDF.GUI.ViewModels {
 						});
 						return cacheUpdated;
 					}
-					else File.Move(staged, path, overwrite: true);
+					else ResultPackageRevision.ReplaceExport(staged, path);
 					return false;
 				}, writingArchive: true);
 				if (rebased) {
+					provider?.MarkDeltaBoundary(boundary);
+					if (session.Source.IndexPath != session.PrivateIndex) session.PrivateIndex = null;
+					session.StructureChanged = false;
+					session.StructuralGroups.Clear();
 					if (savedPruning) {
 						if (session.PathsComplete) session.MissingPaths.Clear();
 						session.RemovedRows.Clear();
@@ -948,10 +1059,8 @@ namespace VDF.GUI.ViewModels {
 						foreach (var row in page.Rows)
 							if (checkedEdits.TryGetValue(row.IndexedResultId, out bool value))
 								row.IndexedOriginalChecked = value;
-					foreach (var step in selectionUndoStack)
-						for (int i = 0; i < step.Count; i++)
-							if (checkedEdits.TryGetValue(step[i].Id, out bool value))
-								step[i] = step[i] with { OriginalChecked = value };
+					if (checkedEdits.Count != 0)
+						foreach (var step in selectionUndoStack) step.Rebase(checkedEdits);
 					foreach (var (id, value) in checkedEdits) {
 						// A disappeared edit means the user returned to the pre-save value.
 						bool desired = session.CheckedEdits.TryGetValue(id, out bool current) ? current : !value;

@@ -19,6 +19,64 @@ using VDF.Core.Utils;
 namespace VDF.Core.Tests.Utils;
 
 public class PairBlacklistTests {
+	[Theory]
+	[InlineData(63)]
+	[InlineData(64)]
+	[InlineData(65)]
+	[InlineData(129)]
+	public void PackedMembership_AgreesWithAllIndependentConflictsAcrossWordBoundaries(int n) {
+		string[] paths = Enumerable.Range(0, n).Select(i => $"{i}.jpg").ToArray();
+		var conflicts = new HashSet<PathPair> {
+			new(paths[0], paths[n - 1]), new(paths[1], paths[n - 2]), new(paths[2], paths[n - 3])
+		};
+		var groups = PairBlacklistFilter.ComputeCompatibleGroups(paths, conflicts);
+		Assert.Equal(8, groups.Count);
+		for (int mask = 0; mask < 8; mask++) {
+			var excluded = Enumerable.Range(0, 3).Select(i => (mask & (1 << i)) != 0 ? i : n - 1 - i);
+			var members = Enumerable.Range(0, n).Except(excluded).ToList();
+			Assert.Single(groups, g => g.SequenceEqual(members));
+		}
+	}
+
+	[Fact]
+	public void CompatibleGroups_StreamFallbackInOriginalOrderAndKeepEveryPair() {
+		const int count = 32;
+		var names = Enumerable.Range(0, count).Select(i => $"{i}.mp4").ToArray();
+		var rejected = Enumerable.Range(0, 13).Select(i => new PathPair(names[2*i], names[2*i+1])).ToHashSet();
+		var expected = (from left in Enumerable.Range(0, count)
+						from right in Enumerable.Range(left + 1, count - left - 1)
+						where !rejected.Contains(new PathPair(names[left], names[right]))
+						select (left, right)).ToList();
+		using var cancel = new CancellationTokenSource();
+		var groups = PairBlacklistFilter.EnumerateCompatibleGroups(names, rejected, cancel.Token);
+		Assert.Equal(expected, groups.Select(g => (g[0], g[1])).ToList());
+		using var stream = groups.GetEnumerator();
+		Assert.True(stream.MoveNext());
+		cancel.Cancel();
+		Assert.Throws<OperationCanceledException>(() => { while (stream.MoveNext()) { } });
+	}
+
+	[Fact]
+	public void OverlappingRows_NeverShareMutableThumbnailLists() {
+		var original = new VDF.Core.ViewModels.DuplicateItem();
+		int notifications = 0;
+		original.PropertyChanged += (_, _) => notifications++;
+		var a = original.CloneForGroup(Guid.NewGuid());
+		a.Path = "copy.mp4";
+		Assert.Equal(0, notifications);
+		original.Path = "source.mp4";
+		Assert.Equal(1, notifications);
+		a.ImageList.Add([1]);
+		a.ThumbnailTimestamps.Add(TimeSpan.Zero);
+		var b = a.CloneForGroup(Guid.NewGuid());
+		b.ImageList.Clear();
+		b.ThumbnailTimestamps.Clear();
+		Assert.Empty(original.ImageList);
+		Assert.Empty(original.ThumbnailTimestamps);
+		Assert.Single(a.ImageList);
+		Assert.Single(a.ThumbnailTimestamps);
+	}
+
 	[Fact]
 	public void PathPair_IsUnordered() {
 		var pairs = new HashSet<PathPair> { new("a", "b") };

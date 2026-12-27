@@ -21,6 +21,8 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using VDF.Core.Utils;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -89,15 +91,29 @@ namespace VDF.GUI.Utils {
 		static long nextGeneration;
 		readonly long generation = Interlocked.Increment(ref nextGeneration);
 		internal (long Generation, string Key) BitmapKey(string key) => (generation, key);
+		bool disposed;
+		internal ThumbnailLru<Avalonia.Media.Imaging.Bitmap>.Lease? CacheDecoded(string key,
+			Avalonia.Media.Imaging.Bitmap bitmap) {
+			lock (_gate) {
+				// Decoding runs outside the pack lock. Do not repopulate a retired
+				// generation if switching results completed while the codec was busy.
+				if (!disposed) return LRUBitmapCache.Instance.Add(BitmapKey(key), bitmap);
+				bitmap.Dispose();
+				return null;
+			}
+		}
 		readonly FileStream _fs;
 		FileStream? _package;
 		long _baseOffset;
 		long _baseLength;
+		// Physical offset in the session file, excluding the separate stored ZIP slice.
+		long sessionStart;
 		bool _indexDirty;
 		readonly string _packPath;
 		readonly string _idxPath;
 		readonly Dictionary<string, (long off, int len)> _idx;
-		readonly Data.IndexedThumbnailDirectory? _diskDirectory;
+		Data.IndexedThumbnailDirectory? _diskDirectory;
+		bool temporaryView;
 		readonly object _gate = new();
 		public readonly string Folder;
 
@@ -105,6 +121,7 @@ namespace VDF.GUI.Utils {
 			Data.IndexedThumbnailDirectory? diskDirectory) {
 			_fs = fs; _idxPath = idxPath; _idx = idx; Folder = folder; _packPath = packPath;
 			_diskDirectory = diskDirectory;
+			sessionStart = fs.Length;
 		}
 
 		public static ThumbPack Open(string folder) => Open(folder, null);
@@ -267,6 +284,129 @@ namespace VDF.GUI.Utils {
 			}
 		}
 
+		// Called while opening the provider, before exposing it to loaders. Replay
+		// only the journal bytes; never extract or duplicate the stored base ZIP.
+		internal void ApplyDeltaEntries(IReadOnlyList<string> deltaPaths, CancellationToken token) {
+			lock (_gate) {
+				temporaryView = true;
+				token.ThrowIfCancellationRequested();
+				if (deltaPaths.Count == 0) return;
+				long start = _fs.Length;
+				if (start != sessionStart) throw new InvalidOperationException("Cannot replay over uncommitted previews.");
+				if (_diskDirectory == null) {
+					long total = File.Exists(_idxPath) ? new FileInfo(_idxPath).Length : 0;
+					foreach (var path in deltaPaths) {
+						token.ThrowIfCancellationRequested();
+						using var zip = ZipFile.OpenRead(path);
+						total = checked(total + (zip.GetEntry("thumbs.idx")?.Length ?? 0));
+						if (!Data.IndexedThumbnailDirectory.ShouldUse(total)) continue;
+						// A small (or absent) base can grow into a large directory
+						// through the journal. Keep that overlay on disk too.
+						FlushIndex(token);
+						using var budget = Data.IndexIoBudget.ForResultRead(token);
+						var scratch = Path.Combine(Folder, Path.GetRandomFileName());
+						_diskDirectory = Data.IndexedThumbnailDirectory.Open(_idxPath, scratch, scratch + ".changes",
+							0, new FileInfo(_idxPath).Length, budget, token, allowSmallBase: true);
+						_idx.Clear();
+						_idx.TrimExcess();
+						break;
+					}
+				}
+				void Replay(Action<string, long, int> put) {
+					foreach (var path in deltaPaths) {
+						token.ThrowIfCancellationRequested();
+						using var zip = ZipFile.OpenRead(path);
+						long offset = checked(_baseLength + _fs.Seek(0, SeekOrigin.End));
+						DeltaPreviews.Append(zip, _fs, offset, put, token);
+					}
+					_fs.Flush();
+					token.ThrowIfCancellationRequested();
+				}
+
+				try {
+					if (_diskDirectory != null) _diskDirectory.ReplaySession(Replay);
+					else {
+						var additions = new Dictionary<string, (long off, int len)>(StringComparer.Ordinal);
+						Replay((key, off, len) => additions[key] = (off, len));
+						foreach (var pair in additions) _idx[pair.Key] = pair.Value;
+					}
+					sessionStart = _fs.Length;
+					_indexDirty |= sessionStart != start;
+				}
+				catch {
+					_fs.SetLength(start);
+					_fs.Position = start;
+					throw;
+				}
+			}
+		}
+
+		// The owner calls this only after the full base or journal has committed,
+		// before permitting another round of preview production.
+		internal void MarkDeltaBoundary() {
+			lock (_gate) sessionStart = _fs.Length;
+		}
+
+		internal long CaptureDeltaBoundary() {
+			lock (_gate) return _fs.Length;
+		}
+
+		internal void MarkDeltaBoundary(long offset) {
+			lock (_gate) sessionStart = Math.Max(sessionStart, Math.Min(offset, _fs.Length));
+		}
+
+		// Do not advance the boundary when staging a ZIP. If the later commit fails
+		// all unpublished previews must still be available to the retry.
+		internal void WriteDeltaEntries(ZipArchive target, CancellationToken token) {
+			lock (_gate) {
+				token.ThrowIfCancellationRequested();
+				if (_fs.Length == sessionStart) return;
+				long start = checked(_baseLength + sessionStart);
+				void Visit(Action<string, long, int> visit) {
+					void Valid(string key, long off, int len) {
+						token.ThrowIfCancellationRequested();
+						if (off < start || failedDecodes.Contains((off, len))) return;
+						if (len <= 0 || off - _baseLength > _fs.Length - len)
+							throw new InvalidDataException("Invalid session preview range.");
+						visit(key, off, len);
+					}
+					if (_diskDirectory != null) _diskDirectory.ReadSessionFrom(start, Valid, token);
+					else foreach (var pair in _idx) Valid(pair.Key, pair.Value.off, pair.Value.len);
+				}
+
+				// Compact overwritten and failed slices. Both passes enumerate the
+				// same locked index, avoiding a second in-memory directory.
+				_fs.Flush();
+				Stream? output = null;
+				var buffer = new byte[65536];
+				try {
+					Visit((key, off, len) => {
+						output ??= target.CreateEntry("thumbs.pack", CompressionLevel.NoCompression).Open();
+						_fs.Position = off - _baseLength;
+						while (len > 0) {
+							token.ThrowIfCancellationRequested();
+							int size = Math.Min(len, buffer.Length);
+							_fs.ReadExactly(buffer, 0, size);
+							output.Write(buffer, 0, size);
+							len -= size;
+						}
+					});
+				}
+				finally { output?.Dispose(); }
+				if (output == null) return;
+
+				using var stream = target.CreateEntry("thumbs.idx", CompressionLevel.Fastest).Open();
+				using var writer = new Utf8JsonWriter(stream);
+				writer.WriteStartObject();
+				long offset = 0;
+				Visit((key, _, len) => {
+					DeltaPreviews.WriteEntry(writer, key, offset, len);
+					offset = checked(offset + len);
+				});
+				writer.WriteEndObject();
+			}
+		}
+
 		internal void WriteIncrementalEntries(ZipArchive archive, CancellationToken token) {
 			lock (_gate) {
 				token.ThrowIfCancellationRequested();
@@ -304,8 +444,19 @@ namespace VDF.GUI.Utils {
 		}
 
 		public void Dispose() {
-			try { if (_diskDirectory == null || _indexDirty) FlushIndex(); }
-			finally { _diskDirectory?.Dispose(); _package?.Dispose(); _fs.Dispose(); }
+			lock (_gate) {
+				if (disposed) return;
+				disposed = true;
+			}
+			// A temporary indexed view is discarded on close. Only explicit full
+			// exports need its combined index; a journal commit already has its own.
+			try { if (!temporaryView && (_diskDirectory == null || _indexDirty)) FlushIndex(); }
+			finally {
+				LRUBitmapCache.Instance.RemoveGeneration(generation);
+				_diskDirectory?.Dispose();
+				_package?.Dispose();
+				_fs.Dispose();
+			}
 		}
 
 		public string? GetDirectory() => Folder;
@@ -378,62 +529,80 @@ namespace VDF.GUI.Utils {
 		}
 	}
 
-	/// <summary> Small, size-limited LRU cache for UI bitmaps (RAM capped). </summary>
 	internal static class LRUBitmapCache {
-		static readonly object gate = new();
-		static readonly LinkedList<(long, string)> lru = new();
-		static readonly Dictionary<(long, string), (Avalonia.Media.Imaging.Bitmap bmp, LinkedListNode<(long, string)> node, long size)> map = new();
-		static long currentBytes;
-		public static long MaxBytes { get; set; } = 128L * 1024 * 1024; // 128 MB
+		internal static readonly ThumbnailLru<Avalonia.Media.Imaging.Bitmap> Instance =
+			new(128L * 1024 * 1024, bitmap => (long)bitmap.PixelSize.Width * bitmap.PixelSize.Height * 4);
+	}
 
-		static long ApproxSize(Avalonia.Media.Imaging.Bitmap bmp)
-			=> (long)bmp.PixelSize.Width * bmp.PixelSize.Height * 4;
+	// Entries have one reference while in the LRU, plus one per displayed row.
+	// Concurrent loaders transfer ownership even when another decoder won the race.
+	internal sealed class ThumbnailLru<T>(long maxBytes, Func<T, long> measure) where T : class, IDisposable {
+		readonly object gate = new();
+		readonly LinkedList<(long, string)> recent = new();
+		readonly Dictionary<(long, string), Entry> entries = new();
+		long bytes;
 
-		public static bool TryGet((long, string) key, out Avalonia.Media.Imaging.Bitmap? bitmap) {
-			lock (gate) {
-				if (map.TryGetValue(key, out var e)) {
-					lru.Remove(e.node);
-					lru.AddFirst(e.node);
-					bitmap = e.bmp;
-					return true;
-				}
+		internal sealed class Entry(T value, LinkedListNode<(long, string)> node, long size) {
+			int references = 1;
+			internal T Value => value;
+			internal LinkedListNode<(long, string)> Node => node;
+			internal long Size => size;
+			internal Lease Acquire() {
+				Interlocked.Increment(ref references);
+				return new Lease(this);
 			}
-			bitmap = null;
-			return false;
+			internal void Release() {
+				if (Interlocked.Decrement(ref references) == 0) value.Dispose();
+			}
 		}
 
-		public static Avalonia.Media.Imaging.Bitmap? GetOrCreate((long, string) key, Func<Avalonia.Media.Imaging.Bitmap?> loader) {
-			if (TryGet(key, out var cached)) return cached;
-			var bmp = loader();
-			if (bmp == null) return null;
-			var size = ApproxSize(bmp);
-			lock (gate) {
-				// Multiple visible rows can refer to the same thumbnail. Recheck after
-				// decoding so concurrent loads do not leave orphaned LRU nodes behind.
-				if (map.TryGetValue(key, out var existing)) {
-					lru.Remove(existing.node);
-					lru.AddFirst(existing.node);
-					return existing.bmp;
-				}
-				var node = lru.AddFirst(key);
-				map[key] = (bmp, node, size);
-				currentBytes += size;
-				EvictIfNeeded();
-			}
-			return bmp;
+		internal sealed class Lease(Entry entry) : IDisposable {
+			Entry? owner = entry;
+			internal T Value => owner!.Value;
+			internal (long, string) Key => owner!.Node.Value;
+			public void Dispose() => Interlocked.Exchange(ref owner, null)?.Release();
 		}
 
-		static void EvictIfNeeded() {
-			while (currentBytes > MaxBytes && lru.Last != null) {
-				var key = lru.Last.Value;
-				lru.RemoveLast();
-				if (map.Remove(key, out var e)) {
-					currentBytes -= e.size;
-					// Important: do not dispose – UI may still display the bitmap.
-					//try { e.bmp.Dispose(); } catch { }
+		internal Lease? TryAcquire((long, string) key) {
+			lock (gate) {
+				if (!entries.TryGetValue(key, out var entry)) return null;
+				recent.Remove(entry.Node);
+				recent.AddFirst(entry.Node);
+				return entry.Acquire();
+			}
+		}
+
+		internal Lease Add((long, string) key, T value) {
+			try {
+				var size = measure(value);
+				lock (gate) {
+					if (TryAcquire(key) is { } existing) return existing;
+					var entry = new Entry(value, recent.AddFirst(key), size);
+					entries.Add(key, entry);
+					value = null!;
+					bytes += size;
+					var lease = entry.Acquire();
+					while (bytes > maxBytes && recent.Last != null)
+						Remove(recent.Last.Value);
+					return lease;
 				}
+			}
+			finally { value?.Dispose(); }
+		}
+
+		void Remove((long, string) key) {
+			var entry = entries[key];
+			entries.Remove(key);
+			recent.Remove(entry.Node);
+			bytes -= entry.Size;
+			entry.Release();
+		}
+
+		internal void RemoveGeneration(long generation) {
+			lock (gate) {
+				foreach (var key in entries.Keys.Where(key => key.Item1 == generation).ToArray())
+					Remove(key);
 			}
 		}
 	}
-
 }

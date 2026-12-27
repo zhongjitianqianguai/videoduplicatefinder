@@ -123,12 +123,12 @@ namespace VDF.GUI.Data {
 			long sourceEntryLength,
 			IndexIoBudget budget,
 			CancellationToken token,
-			Action? materializeSource = null) {
+			Action? materializeSource = null, bool allowSmallBase = false) {
 			ArgumentException.ThrowIfNullOrWhiteSpace(sourceIndexPath);
 			ArgumentException.ThrowIfNullOrWhiteSpace(cachePath);
 			ArgumentException.ThrowIfNullOrWhiteSpace(sessionPath);
 			ArgumentNullException.ThrowIfNull(budget);
-			if (!ShouldUse(sourceEntryLength))
+			if (!ShouldUse(sourceEntryLength) && !allowSmallBase)
 				throw new ArgumentOutOfRangeException(nameof(sourceEntryLength), "The disk-backed path is only for indexes larger than 8 MiB.");
 			token.ThrowIfCancellationRequested();
 
@@ -213,6 +213,36 @@ namespace VDF.GUI.Data {
 				sessionInsert.Parameters["$offset"].Value = offset;
 				sessionInsert.Parameters["$length"].Value = length;
 				sessionInsert.ExecuteNonQuery();
+			}
+		}
+
+		internal void ReplaySession(Action<Action<string, long, int>> replay) {
+			lock (gate) {
+				ThrowIfDisposed();
+				using var transaction = sessionConnection.BeginTransaction();
+				sessionInsert.Transaction = transaction;
+				try {
+					replay(AddSessionEntry);
+					transaction.Commit();
+				}
+				finally { sessionInsert.Transaction = null; }
+			}
+		}
+
+		internal void ReadSessionFrom(long start, Action<string, long, int> visit, CancellationToken token) {
+			lock (gate) {
+				ThrowIfDisposed();
+				using var command = sessionConnection.CreateCommand();
+				command.CommandText = """
+					SELECT key,payload_offset,payload_length FROM added
+					WHERE payload_offset >= $start ORDER BY payload_offset,key
+					""";
+				command.Parameters.AddWithValue("$start", start);
+				using var rows = command.ExecuteReader();
+				while (rows.Read()) {
+					token.ThrowIfCancellationRequested();
+					visit(rows.GetString(0), rows.GetInt64(1), rows.GetInt32(2));
+				}
 			}
 		}
 

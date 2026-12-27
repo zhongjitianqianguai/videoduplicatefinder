@@ -128,10 +128,19 @@ namespace VDF.GUI.Data {
 					var info = new FileInfo(path);
 					if (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0)
 						throw new IOException("Unexpected cache link.");
-					return info.Exists ? $"{revision}:{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "-";
+					if (!info.Exists) return "-";
+					string state = $"{revision}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+					if (path != package) return state;
+					using var snapshot = ResultDeltaLog.Open(path);
+					return snapshot.Generation == 0 ? state : $"{state}:delta:{snapshot.Generation}";
 				}
 				long Bytes(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
-				long Total() => Bytes(database) + Bytes(package) + Bytes(package + ".browse.sqlite");
+				long Total() {
+					long total = Bytes(database) + Bytes(package) + Bytes(package + ".browse.sqlite");
+					if (!File.Exists(package)) return total;
+					using var snapshot = ResultDeltaLog.Open(package);
+					return total + snapshot.Paths.Sum(Bytes);
+				}
 				string dbBefore = State(database), packageBefore = State(package);
 				if (File.Exists(Path.Combine(folder, "ScannedFiles_new.db")))
 					throw new IOException("Unresolved database checkpoint.");
@@ -149,12 +158,16 @@ namespace VDF.GUI.Data {
 					DatabaseUtils.CompactExcluded(folder, new ScanEngine.LiveExclusions(rules), token);
 				token.ThrowIfCancellationRequested();
 				Report($"Cache entries cleared: {removed}. Checking automatic backup.");
-				if (last.ElementAtOrDefault(1) != packageBefore)
-					CheckCapacity(Bytes(package) + 3 * Bytes(package + ".browse.sqlite"));
 				var (rows, previews) = last.ElementAtOrDefault(1) == packageBefore ? (0L, 0) :
-					DiskResultIndex.CompactBackup(package, policy, token);
+					DiskResultIndex.CompactBackup(package, policy, token, deltaBytes =>
+						CheckCapacity(deltaBytes > 0 ? deltaBytes : Bytes(package) + 3 * Bytes(package + ".browse.sqlite")));
 				token.ThrowIfCancellationRequested();
-				File.WriteAllLines(stamp, [State(database), State(package)]);
+				string packageAfter = State(package);
+				// A concurrently appended generation has not been checked, even if
+				// its base bytes and timestamp are unchanged. Never receipt it.
+				if (rows == 0 && previews == 0 ? packageBefore != packageAfter : packageAfter.Contains(":delta:", StringComparison.Ordinal))
+					throw new IOException("The automatic backup changed during cleanup.");
+				File.WriteAllLines(stamp, [State(database), packageAfter]);
 				Report($"Completed: database={removed}, results={rows}, thumbnails={previews}, reclaimedBytes={before - Total()}.");
 				return 0;
 			}

@@ -71,7 +71,17 @@ internal static partial class FfmpegEngine {
 				graph.Append($"trim=end_frame=1,setpts=PTS-STARTPTS,{filter}[v{i}];");
 			}
 			for (int i = 0; i < times.Count; i++) graph.Append($"[v{i}]");
-			graph.Append($"concat=n={times.Count}:v=1:a=0[out]");
+			graph.Append($"concat=n={times.Count}:v=1:a=0");
+			// Each independent seek contributes a single frame starting at PTS 0.
+			// A concat of zero-duration segments may send duplicate timestamps to
+			// the MJPEG encoder. Number the already selected frames on a matching
+			// encoder clock; never round or change any input seek.
+			if (!gray) {
+				graph.Append(",settb=1/25,setpts=N");
+				args.Add("-enc_time_base");
+				args.Add("1:25");
+			}
+			graph.Append("[out]");
 			foreach (string arg in new[] { "-filter_complex_threads", "1", "-filter_complex", graph.ToString(),
 				"-map", "[out]", "-fps_mode", "passthrough", "-frames:v", times.Count.ToString(CultureInfo.InvariantCulture),
 				"-f", gray ? "rawvideo" : "mjpeg", gray ? "-pix_fmt" : "-q:v", gray ? "gray" : "3", "pipe:1" })

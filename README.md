@@ -155,6 +155,20 @@ vdf-cli results --input /path/to/gui-results.zip --group GROUP_GUID \
 VDF.GUI --results /path/to/gui-results.zip
 ```
 
+#### Incremental desktop backups
+
+After the initial backup, incremental scans keep `backup.scanresults` as the base
+archive. The adjacent `backup.scanresults.delta.head` and
+`backup.scanresults.delta-*.zip` files contain the committed changes, including
+thumbnail updates. Keep these files together, with their original names. They
+are required for recovery even when a browse index exists. The SQLite browse
+index can be rebuilt from them.
+
+The updated desktop app and CLI read the combined result when given the base
+path. To share one file or open the latest results in an older version, export
+the results with thumbnails to a new ZIP from the desktop app. Copying the base
+archive alone only transfers its original snapshot.
+
 #### Diagnose one pair
 ```bash
 # Show every duration, sampling, brightness and structural-confirmation gate

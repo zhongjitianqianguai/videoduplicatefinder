@@ -25,6 +25,53 @@ namespace VDF.IntegrationTests.ApplicationFlows;
 
 public sealed class DiskIncrementalMergeTests {
 	[Theory]
+	[InlineData(CompressionLevel.NoCompression)]
+	[InlineData(CompressionLevel.Fastest)]
+	public void IncrementalStagePreservesMixedPayloadLengthsAndCancelsBeforePublication(CompressionLevel compression) {
+		string directory = Path.Combine(Path.GetTempPath(), "vdf-stage-" + Guid.NewGuid().ToString("N"));
+		Directory.CreateDirectory(directory);
+		try {
+			string package = Path.Combine(directory, "results.scanresults"), database = Path.Combine(directory, "browse.sqlite");
+			string output = package + ".next", index = database + ".next";
+			var group = Guid.NewGuid();
+			var keys = new[] { new string('a', 4096), "b", new string('c', 75000), "d" };
+			var source = keys.Select((key, i) => new DuplicateItemVM(new DuplicateItem {
+				Path = $"{i}.mp4", GroupId = group, SizeLong = i + 2, Similarity = 95
+			}) { ThumbnailKey = key, Checked = i == 1 }).ToList();
+			using (var zip = ZipFile.Open(package, ZipArchiveMode.Create))
+			using (var stream = zip.CreateEntry("scan.json", compression).Open())
+				JsonSerializer.Serialize(stream, new ScanResultsEnvelope { Items = [.. source] }, GuiJsonFieldsContext.Default.ScanResultsEnvelope);
+			var revision = ResultPackageRevision.Read(package);
+			using var old = DiskResultIndex.OpenOrBuild(package, database, "source", (rows, _) => rows, CancellationToken.None);
+			Assert.Equal(compression == CompressionLevel.NoCompression, old.UsesPackageReferences);
+			Assert.Equal(source.Select(r => r.ItemInfo.Path), old.ReadDistinctDeltaPaths(default));
+			using var cancel = new CancellationTokenSource();
+			var phases = new List<DiskResultIndex.DeltaStage>();
+			Assert.ThrowsAny<OperationCanceledException>(() =>
+				old.StageDelta(package, output, index, "next", new HashSet<Guid>(), _ => [], [], null, cancel.Token,
+					(stage, rows) => {
+						phases.Add(stage);
+						if (stage != DiskResultIndex.DeltaStage.Index) return;
+						Assert.Equal(4L, rows);
+						cancel.Cancel();
+					}));
+			Assert.Equal(Enum.GetValues<DiskResultIndex.DeltaStage>(), phases);
+			Assert.False(File.Exists(output));
+			Assert.False(File.Exists(index));
+			Assert.Equal(revision, ResultPackageRevision.Read(package));
+			old.StageDelta(package, output, index, "next", new HashSet<Guid>(), _ => [], [], null, default);
+			using var saved = DiskResultIndex.OpenExistingForWorker(output, index, "next");
+			Assert.Equal(old.Totals, saved.Totals);
+			Assert.Equal(keys, saved.ReadAll(default).Select(r => r.Item.ThumbnailKey));
+			using var archive = ZipFile.OpenRead(output);
+			using var input = archive.GetEntry("scan.json")!.Open();
+			var payload = JsonSerializer.Deserialize(input, GuiJsonFieldsContext.Default.ScanResultsEnvelope)!;
+			Assert.Equal(keys, payload.Items.Select(row => row.ThumbnailKey));
+		}
+		finally { Directory.Delete(directory, recursive: true); }
+	}
+
+	[Theory]
 	[InlineData(false)]
 	[InlineData(true)]
 	public void SparseOverlapMatchesCuratedMergeWithPrunedRows(bool externalPruning) {

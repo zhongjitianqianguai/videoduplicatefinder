@@ -78,21 +78,35 @@ namespace VDF.CLI.Commands {
 					return 1;
 				}
 
-				ScanResultsPackage package;
+				PackageRows package;
 				try {
-					package = await ScanResultsPackageReader.ReadAsync(input, ct);
+					if (!dryRun) {
+						PackageRows.CheckDestination(input, checkpoint.FullName);
+						PackageRows.CheckDestination(input, report.FullName);
+					}
+					package = new PackageRows(input, ct);
 				}
-				catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException) {
+				catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) {
 					Console.Error.WriteLine($"Error reading package: {ex.Message}");
 					return 1;
 				}
-
-				var explicitItems = package.Items
+				using var source = package;
+				var imagePaths = new HashSet<string>(PathComparer.ForCurrentPlatform);
+				var reportOrder = new List<DuplicateItem>();
+				List<DuplicateItem> videos;
+				try {
+					videos = package.ReadVideos(imagePaths, reportOrder).Videos.Select(row => row.ItemInfo!).ToList();
+				}
+				catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) {
+					Console.Error.WriteLine($"Error reading package: {ex.Message}");
+					return 1;
+				}
+				var explicitItems = videos
 					.Where(item => AiUpscaleDetector.TryGetStandaloneHintResult(item, out _))
 					.Select(item => item.Path)
 					.Distinct(PathComparer.ForCurrentPlatform)
 					.ToList();
-				var candidatePairs = CollectCandidatePairs(package.Items);
+				var candidatePairs = CollectCandidatePairs(videos);
 				Console.Error.WriteLine($"Explicit AI/enhancement labels: {explicitItems.Count:N0} file(s).");
 				Console.Error.WriteLine($"Nine-frame candidates: {candidatePairs.Count:N0} unique pair(s), including explicitly named same-resolution variants.");
 				if (dryRun) return 0;
@@ -151,10 +165,16 @@ namespace VDF.CLI.Commands {
 						Console.Error.WriteLine($"Analysed {done:N0}/{candidatePairs.Count:N0} pair(s)...");
 				});
 
-				var summary = ApplyResults(package.ResultItems, results.Values);
+				var summary = PrepareResults(videos, results.Values, imagePaths, out var apply);
+				IEnumerable<GuiScanResultItem> UpdatedRows() {
+					foreach (var row in package.ReadRows()) {
+						if (row.ItemInfo != null) apply(row.ItemInfo);
+						yield return row;
+					}
+				}
 				await ScanResultsPackageReader.WriteUpdatedItemsAsync(
-					input, output, package.Version, package.ResultItems, ct);
-				await WriteReportAsync(report, results.Values, package.Items, ct);
+					input, output, package.Version, UpdatedRows(), ct, expectedGeneration: package.Generation);
+				await WriteReportAsync(report, results.Values, reportOrder, ct);
 				Console.Error.WriteLine($"AI-reviewed package written: {output.FullName}");
 				Console.Error.WriteLine($"Detailed similarity report written: {report.FullName}");
 				Console.Error.WriteLine($"Resumable audit log: {checkpoint.FullName}");
@@ -320,13 +340,20 @@ namespace VDF.CLI.Commands {
 			IEnumerable<GuiScanResultItem> wrappedItems,
 			IEnumerable<AiUpscaleDetectionResult> pairResults) {
 			var items = wrappedItems.Where(item => item.ItemInfo != null).Select(item => item.ItemInfo!).ToList();
-			foreach (var item in items) {
+			var summary = PrepareResults(items, pairResults, null, out var apply);
+			foreach (var item in items) apply(item);
+			return summary;
+		}
+
+		static AiUpscaleBatchSummary PrepareResults(List<DuplicateItem> items, IEnumerable<AiUpscaleDetectionResult> pairResults,
+			HashSet<string>? imagePaths, out Action<DuplicateItem> apply) {
+			static void ResetAndCheckHint(DuplicateItem item) {
 				item.AiUpscaleProbability = 0;
 				item.AiUpscaleSourcePath = string.Empty;
 				item.AiUpscaleReason = string.Empty;
 				item.AiUpscaleDetectionCompleted = false;
 				item.AiUpscalePreferredOriginal = false;
-				if (!AiUpscaleDetector.TryGetStandaloneHintResult(item, out var explicitResult)) continue;
+				if (!AiUpscaleDetector.TryGetStandaloneHintResult(item, out var explicitResult)) return;
 				item.AiUpscaleProbability = explicitResult.Probability;
 				item.AiUpscaleDetectionCompleted = true;
 				item.AiUpscaleReason = "文件名明确标注为 AI/超分辨率或增强、修复版本。";
@@ -336,7 +363,8 @@ namespace VDF.CLI.Commands {
 			var bestByHigherPath = conclusive
 				.GroupBy(result => result.HigherResolutionPath, PathComparer.ForCurrentPlatform)
 				.ToDictionary(group => group.Key, group => group.MaxBy(result => result.Probability)!, PathComparer.ForCurrentPlatform);
-			foreach (var item in items) {
+			void Score(DuplicateItem item) {
+				ResetAndCheckHint(item);
 				if (bestByHigherPath.TryGetValue(item.Path, out var result)) {
 					item.AiUpscaleProbability = Math.Max(item.AiUpscaleProbability, result.Probability);
 					item.AiUpscaleSourcePath = result.LowerResolutionPath;
@@ -350,15 +378,21 @@ namespace VDF.CLI.Commands {
 				}
 			}
 
+			foreach (var item in items) Score(item);
 			var suspectedPaths = items.Where(item => item.IsLikelyAiUpscale)
 				.Select(item => item.Path).ToHashSet(PathComparer.ForCurrentPlatform);
+			if (imagePaths != null)
+				foreach (var (path, result) in bestByHigherPath)
+					if (result.Probability >= 80 && imagePaths.Contains(path)) suspectedPaths.Add(path);
 			var originalPaths = conclusive.Where(result => result.Probability >= 80 && !suspectedPaths.Contains(result.LowerResolutionPath))
 				.Select(result => result.LowerResolutionPath).ToHashSet(PathComparer.ForCurrentPlatform);
-			foreach (var item in items.Where(item => originalPaths.Contains(item.Path))) {
+			apply = item => {
+				Score(item);
+				if (!originalPaths.Contains(item.Path)) return;
 				item.AiUpscalePreferredOriginal = true;
 				if (item.AiUpscaleReason.Length == 0)
 					item.AiUpscaleReason = "更高分辨率或明确标注的版本已由多组对应帧确认为 AI/算法处理衍生版。";
-			}
+			};
 
 			return new AiUpscaleBatchSummary(suspectedPaths.Count, originalPaths.Count, conclusive.Count);
 		}

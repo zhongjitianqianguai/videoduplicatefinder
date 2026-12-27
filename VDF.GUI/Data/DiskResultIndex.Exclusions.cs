@@ -60,6 +60,12 @@ namespace VDF.GUI.Data {
 						// Include existing rules to catch direct children missed by those builds.
 						extension.Progress?.Invoke(1, 0);
 						CollectExcludedRows(db, extension.Rules, token);
+						// Preserve the changed group ids for journal publication.
+						using (var marker = db.CreateCommand()) {
+							marker.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delta_projection'";
+							if (marker.ExecuteScalar() != null)
+								ExecutePragma(db, "INSERT OR IGNORE INTO delta_projection SELECT gid FROM excluded_rows");
+						}
 						RemoveExcludedRows(db, extension.Progress);
 						using var publish = db.CreateCommand();
 						publish.CommandText = "UPDATE store_meta SET policy_key=$key WHERE source_reference_count>=0";

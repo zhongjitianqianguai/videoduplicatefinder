@@ -20,7 +20,6 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using System.Reactive;
 using System.Text;
-using System.Text.Json;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using Avalonia.Collections;
@@ -76,20 +75,9 @@ namespace VDF.GUI.ViewModels {
 	}
 	internal class RelocateFilesDialogVM : ReactiveObject {
 		private readonly Window _owner;
-		private readonly HashSet<FileEntry> _entries;
-		private readonly string TempDatabaseFile;
-		private readonly DatabaseWrapper DbWrapper;
-		// Only forwarded to ScanEngine.ExportDataBaseToJson (which serializes through
-		// its own typed metadata); local (de)serialization uses CoreJsonContext directly.
-		static readonly JsonSerializerOptions serializerOptions = new() {
-			IncludeFields = true,
-		};
+		readonly DatabaseUtils.EditSession session = new();
 		public RelocateFilesDialogVM(Window owner) {
 			_owner = owner;
-			TempDatabaseFile = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
-			ScanEngine.ExportDataBaseToJson(TempDatabaseFile, serializerOptions);
-			DbWrapper = JsonSerializer.Deserialize(File.ReadAllBytes(TempDatabaseFile), VDF.Core.Utils.CoreJsonContext.Default.DatabaseWrapper)!;
-			_entries = [.. DbWrapper.Entries];
 		}
 
 		// Mode toggles
@@ -214,7 +202,7 @@ namespace VDF.GUI.ViewModels {
 
 			List<RelocateCandidate> candidates = new();
 
-			foreach (var e in _entries) {
+			foreach (var e in session.Rows) {
 				var full = Path.GetFullPath(e.Path);
 				if (full.StartsWith(oldP, comparison)) {
 					var suffix = full.Substring(oldP.Length);
@@ -235,7 +223,8 @@ namespace VDF.GUI.ViewModels {
 		void BuildPreviewRescan() {
 			if (!ScanRoots.Any()) return;
 			// 1) Build list of missing entries (files that no longer exist at their recorded path)
-			var missing = _entries.Where(x => !File.Exists(x.Path)).ToList();
+			var missing = session.Rows.Where(x => !File.Exists(x.Path)).ToList();
+			var sizes = missing.Select(x => x.FileSize).ToHashSet();
 
 			// 2) Build an index of all files in scan roots by size
 			var bySize = new Dictionary<long, List<string>>();
@@ -244,6 +233,7 @@ namespace VDF.GUI.ViewModels {
 				foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) {
 					try {
 						var fi = new FileInfo(path);
+						if (!sizes.Contains(fi.Length)) continue;
 						if (!bySize.TryGetValue(fi.Length, out var list)) {
 							list = new List<string>(1);
 							bySize[fi.Length] = list;
@@ -331,29 +321,16 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		void ApplyImpl() {
-			foreach (var row in Preview.Where(p => p.Selected && !string.IsNullOrWhiteSpace(p.NewPath))) {
-				if (string.IsNullOrEmpty(row.NewPath))
-					continue;
-				_entries.Remove(row.Entry);
-				row.Entry.Path = Path.GetFullPath(row.NewPath!);
-				_entries.Add(row.Entry);
-			}
-
-			DbWrapper.Entries = [.. _entries];
 			try {
-				File.WriteAllBytes(TempDatabaseFile, JsonSerializer.SerializeToUtf8Bytes(DbWrapper, VDF.Core.Utils.CoreJsonContext.Default.DatabaseWrapper));
+				var changes = Preview.Where(p => p.Selected && !string.IsNullOrWhiteSpace(p.NewPath))
+					.ToDictionary(p => p.Entry, p => p.NewPath!);
+				if (changes.Count != 0)
+					session.Commit(session.Rows.Select(e => changes.TryGetValue(e, out string? path)
+						? e.WithPath(path) : e));
 			}
 			catch (Exception e) {
-				Logger.Instance.Info($"Failed to save changes to database file, because of {e}");
+				_ = Views.MessageBoxService.Show(e.Message);
 				return;
-			}
-			ScanEngine.ImportDataBaseFromJson(TempDatabaseFile, serializerOptions);
-			ScanEngine.SaveDatabase();
-			try {
-				File.Delete(TempDatabaseFile);
-			}
-			catch (Exception e) {
-				Logger.Instance.Info($"Failed to delete temporarily database file '{TempDatabaseFile}', because of {e}");
 			}
 			_owner.Close();
 		}

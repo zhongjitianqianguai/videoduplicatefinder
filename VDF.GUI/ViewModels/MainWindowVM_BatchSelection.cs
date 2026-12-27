@@ -27,6 +27,70 @@ using VDF.GUI.Views;
 namespace VDF.GUI.ViewModels {
 	public partial class MainWindowVM : ReactiveObject {
 		CancellationTokenSource? selectionCancellation;
+		internal sealed class UndoStep {
+			List<SelectionChange>? direct;
+			byte[]? packed;
+			int count;
+
+			internal UndoStep(List<SelectionChange> changes) => Store(changes);
+
+			void Store(List<SelectionChange> changes) {
+				count = changes.Count;
+				if (count < 1024 || changes.Any(change => change.Item != null)) {
+					direct = changes;
+					packed = null;
+					return;
+				}
+				using var buffer = new MemoryStream();
+				using (var compressed = new System.IO.Compression.DeflateStream(buffer,
+					System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+				using (var output = new BinaryWriter(compressed)) {
+					long previous = 0;
+					foreach (var change in changes) {
+						long delta = unchecked(change.Id - previous);
+						output.Write7BitEncodedInt64((delta << 1) ^ (delta >> 63));
+						output.Write7BitEncodedInt64(change.Bytes);
+						output.Write(change.OriginalChecked);
+						output.Write(change.OldChecked);
+						previous = change.Id;
+					}
+				}
+				packed = buffer.ToArray();
+				direct = null;
+			}
+
+			internal List<SelectionChange> Read() {
+				if (direct != null) return direct;
+				using var buffer = new MemoryStream(packed!, writable: false);
+				using var stream = new System.IO.Compression.DeflateStream(buffer, System.IO.Compression.CompressionMode.Decompress);
+				using var input = new BinaryReader(stream);
+				var result = new List<SelectionChange>(count);
+				long id = 0;
+				for (int i = 0; i < count; i++) {
+					long code = input.Read7BitEncodedInt64();
+					id = unchecked(id + ((code >>> 1) ^ -(code & 1)));
+					result.Add(new(null, id, input.Read7BitEncodedInt64(), input.ReadBoolean(), input.ReadBoolean()));
+				}
+				return result;
+			}
+
+			internal bool Prune(IReadOnlySet<long> removed) {
+				var step = Read();
+				if (step.RemoveAll(change => removed.Contains(change.Id)) != 0) Store(step);
+				return count == 0;
+			}
+
+			internal void Rebase(IReadOnlyDictionary<long, bool> checks) {
+				var step = Read();
+				bool changed = false;
+				for (int i = 0; i < step.Count; i++)
+					if (checks.TryGetValue(step[i].Id, out bool value)) {
+						step[i] = step[i] with { OriginalChecked = value };
+						changed = true;
+					}
+				if (changed) Store(step);
+			}
+		}
 		internal enum SelectionRule { Identical, Smallest, Oldest, Newest, Quality, Clear, Invert, Missing, Preview }
 
 		// Undo for a paged view must not pin the deserialized rows or their thumbnails.
@@ -46,8 +110,8 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		internal static IEnumerable<List<DuplicateItemVM>> SelectionGroups(DiskResultIndex index, DiskResultQuery query,
-			IReadOnlyDictionary<long, DiskResultRowEdit> edits, IReadOnlyDictionary<long, bool> checks, CancellationToken token) {
-			foreach (var group in index.ReadSelectionGroups(token)) {
+			IReadOnlyDictionary<long, DiskResultRowEdit> edits, IReadOnlyDictionary<long, bool> checks, CancellationToken token, bool onlyChecked = false) {
+			foreach (var group in index.ReadSelectionGroups(token, onlyChecked ? checks : null)) {
 				foreach (var row in group) ApplyIndexedEdits(row, edits, checks);
 				bool show = (!query.OnlyCheckedGroups || group.Any(row => row.Checked)) &&
 					(query.PathNeedle.Length == 0 || group.Any(row => PathMatchesFilter(row.ItemInfo.Path, query.PathNeedle)));
@@ -85,6 +149,13 @@ namespace VDF.GUI.ViewModels {
 			IReadOnlyList<string> qualityOrder, CancellationToken token, CleanupDryRunReport? preview = null, string reason = "") {
 			var changes = new List<SelectionChange>();
 			var candidates = new List<(string Path, SelectionChange Change)>();
+			var paths = new HashSet<string>(PathComparer.ForCurrentPlatform);
+			string SharedPath(string path) {
+				if (!indexed) return path;
+				if (paths.TryGetValue(path, out var canonical)) return canonical;
+				paths.Add(path);
+				return path;
+			}
 			var keptPaths = new HashSet<string>(PathComparer.ForCurrentPlatform);
 			var previewPaths = new HashSet<string>(PathComparer.ForCurrentPlatform);
 			var criteria = ResolveCriteria(qualityOrder).ToArray();
@@ -115,7 +186,7 @@ namespace VDF.GUI.ViewModels {
 					foreach (var row in scope) {
 						if (!row.IsVisibleInFilter) continue;
 						if (rule == SelectionRule.Missing) {
-							if (!row.Checked) candidates.Add((row.ItemInfo.Path, SelectionChange.Capture(row, indexed)));
+							if (!row.Checked) candidates.Add((SharedPath(row.ItemInfo.Path), SelectionChange.Capture(row, indexed)));
 						}
 						else if (rule == SelectionRule.Invert || row.Checked)
 							changes.Add(SelectionChange.Capture(row, indexed));
@@ -126,7 +197,7 @@ namespace VDF.GUI.ViewModels {
 				foreach (var row in group) {
 					var change = SelectionChange.Capture(row, indexed);
 					bool check = desired.TryGetValue(row, out bool value) ? value : row.Checked;
-					if (check) candidates.Add((row.ItemInfo.Path, change));
+					if (check) candidates.Add((SharedPath(row.ItemInfo.Path), change));
 					else {
 						keptPaths.Add(row.ItemInfo.Path);
 						if (row.Checked) changes.Add(change);

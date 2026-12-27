@@ -38,8 +38,28 @@ namespace VDF.GUI.Views {
 			KeyboardShortcutManager.Instance.ApplyBindings(dataGrid, commandMap);
 		}
 
-		private void DatabaseViewer_Closing(object? sender, System.ComponentModel.CancelEventArgs e) 
-			=> ((DatabaseViewerVM)DataContext!).Save();
+		bool discardEdits, resolvingSaveError;
+		async void DatabaseViewer_Closing(object? sender, System.ComponentModel.CancelEventArgs e) {
+			if (e.Cancel || discardEdits) return;
+			if (resolvingSaveError) {
+				e.Cancel = true;
+				return;
+			}
+			try { ((DatabaseViewerVM)DataContext!).Save(); }
+			catch (Exception ex) {
+				e.Cancel = true;
+				resolvingSaveError = true;
+				try {
+					var choice = await MessageBoxService.Show($"{ex.Message}\n\nClose without saving these edits?",
+						MessageBoxButtons.Yes | MessageBoxButtons.No, defaultButton: MessageBoxButtons.No);
+					if (choice == MessageBoxButtons.Yes) {
+						discardEdits = true;
+						Close();
+					}
+				}
+				finally { resolvingSaveError = false; }
+			}
+		}
 
 		void InitializeComponent() => AvaloniaXamlLoader.Load(this);		
 

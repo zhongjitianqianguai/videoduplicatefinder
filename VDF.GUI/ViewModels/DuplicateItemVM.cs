@@ -38,6 +38,8 @@ namespace VDF.GUI.ViewModels {
 		static readonly SemaphoreSlim ThumbnailDecodeSlots = new(2, 2);
 		readonly object thumbnailLoadGate = new();
 		CancellationTokenSource? thumbnailLoadCancellation;
+		ThumbnailLru<Bitmap>.Lease? visibleBitmap;
+		bool unloaded;
 
 		//For JSON deserialization only
 #pragma warning disable CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
@@ -82,8 +84,12 @@ namespace VDF.GUI.ViewModels {
 						token.ThrowIfCancellationRequested();
 						if (!ReferenceEquals(provider, ThumbCacheHelpers.Provider)) return;
 						if (produced && uiBmp == null) return;
-						if (uiBmp != null && ReferenceEquals(LRUBitmapCache.GetOrCreate(provider.BitmapKey(key), () => uiBmp), uiBmp))
-							uiBmp = null; // The cache now owns this bitmap.
+						if (uiBmp != null) {
+							var producedBitmap = uiBmp;
+							uiBmp = null;
+							using var cached = provider.CacheDecoded(key, producedBitmap);
+							if (cached == null) return;
+						}
 						ThumbnailKey = key;
 						if (width > 0 && stored.len > 0)
 							ItemInfo.HasPackedThumbnail = () => ReferenceEquals(provider, ThumbCacheHelpers.Provider) &&
@@ -107,7 +113,7 @@ namespace VDF.GUI.ViewModels {
 		[JsonIgnore]
 		public Bitmap? Thumbnail {
 			get {
-				if (string.IsNullOrEmpty(ThumbnailKey)) return null;
+				if (unloaded || string.IsNullOrEmpty(ThumbnailKey)) return null;
 				var provider = ThumbCacheHelpers.Provider;
 				if (provider == null)
 #if DEBUG
@@ -115,7 +121,14 @@ namespace VDF.GUI.ViewModels {
 #else
 					return null;
 #endif
-				return LRUBitmapCache.TryGet(provider.BitmapKey(ThumbnailKey), out var bitmap) ? bitmap : null;
+				var key = provider.BitmapKey(ThumbnailKey);
+				if (visibleBitmap?.Key != key) {
+					var previous = visibleBitmap;
+					visibleBitmap = LRUBitmapCache.Instance.TryAcquire(key);
+					// Allow both bindings to switch before releasing the old image.
+					if (previous != null) Dispatcher.UIThread.Post(previous.Dispose, DispatcherPriority.Background);
+				}
+				return visibleBitmap?.Value;
 			}
 		}
 
@@ -213,8 +226,12 @@ namespace VDF.GUI.ViewModels {
 		internal void BeginVisibleThumbnailLoad() {
 			var key = ThumbnailKey;
 			var provider = ThumbCacheHelpers.Provider;
-			if (string.IsNullOrEmpty(key) || provider == null || LRUBitmapCache.TryGet(provider.BitmapKey(key), out _))
+			unloaded = false;
+			if (string.IsNullOrEmpty(key) || provider == null) return;
+			if (Thumbnail != null) {
+				RefreshThumbnail();
 				return;
+			}
 
 			CancellationTokenSource cancellation;
 			lock (thumbnailLoadGate) {
@@ -229,6 +246,12 @@ namespace VDF.GUI.ViewModels {
 		internal void CancelVisibleThumbnailLoad() {
 			lock (thumbnailLoadGate)
 				thumbnailLoadCancellation?.Cancel();
+			unloaded = true;
+			var previous = visibleBitmap;
+			visibleBitmap = null;
+			if (previous == null) return;
+			RefreshThumbnail();
+			previous.Dispose();
 		}
 
 		async Task LoadVisibleThumbnailAsync(string key, ThumbPack provider, CancellationTokenSource cancellation) {
@@ -239,24 +262,29 @@ namespace VDF.GUI.ViewModels {
 				enteredDecodeSlot = true;
 				token.ThrowIfCancellationRequested();
 
-				await Task.Run(() => {
+				var lease = await Task.Run(() => {
 					token.ThrowIfCancellationRequested();
-					LRUBitmapCache.GetOrCreate(provider.BitmapKey(key), () => {
-						using var stream = provider.OpenKey(key, out var offset);
-						if (stream == null || stream.Length == 0) return null;
-						try { return new Bitmap(stream); }
-						catch {
-							if (!token.IsCancellationRequested) provider.ReportFailedDecode(offset, checked((int)stream.Length));
-							throw;
-						}
-					});
+					var cacheKey = provider.BitmapKey(key);
+					if (LRUBitmapCache.Instance.TryAcquire(cacheKey) is { } cached) return cached;
+					using var stream = provider.OpenKey(key, out var offset);
+					if (stream == null || stream.Length == 0) return null;
+					Bitmap decoded;
+					try { decoded = new Bitmap(stream); }
+					catch {
+						if (!token.IsCancellationRequested) provider.ReportFailedDecode(offset, checked((int)stream.Length));
+						throw;
+					}
+					return provider.CacheDecoded(key, decoded);
 				}, token);
-
-				if (!token.IsCancellationRequested)
-					Dispatcher.UIThread.Post(() => {
-						if (!token.IsCancellationRequested && ThumbnailKey == key && ReferenceEquals(provider, ThumbCacheHelpers.Provider))
-							this.RaisePropertyChanged(nameof(Thumbnail));
-					}, DispatcherPriority.Background);
+				if (lease == null) return;
+				if (token.IsCancellationRequested || unloaded || ThumbnailKey != key || !ReferenceEquals(provider, ThumbCacheHelpers.Provider)) {
+					lease.Dispose();
+					return;
+				}
+				var previous = visibleBitmap;
+				visibleBitmap = lease;
+				RefreshThumbnail();
+				previous?.Dispose();
 			}
 			catch (OperationCanceledException) { }
 			catch { /* A damaged thumbnail must not interrupt scrolling. */ }

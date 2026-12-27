@@ -23,6 +23,7 @@ using System.Threading;
 using Avalonia;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Threading;
 using ReactiveUI;
 using VDF.Core.FFTools;
 using VDF.GUI.Data;
@@ -30,7 +31,7 @@ using VDF.GUI.Utils;
 
 namespace VDF.GUI.ViewModels {
 	public enum CompareMode { Single, Swipe, SideBySide, Stacked }
-	public sealed class ThumbnailComparerVM : ReactiveObject {
+	public sealed class ThumbnailComparerVM : ReactiveObject, IDisposable {
 		public ObservableCollection<LargeThumbnailDuplicateItem> Items { get; }
 
 		private LargeThumbnailDuplicateItem? _selectedItemA;
@@ -105,6 +106,7 @@ namespace VDF.GUI.ViewModels {
 		CancellationTokenSource? _messageCts;
 		public void ShowMessage(string msg, int millis = 3000) {
 			_messageCts?.Cancel();
+			_messageCts?.Dispose();
 			_messageCts = new CancellationTokenSource();
 			UserMessage = msg;
 			IsMessageVisible = true;
@@ -252,6 +254,14 @@ namespace VDF.GUI.ViewModels {
 			set { this.RaiseAndSetIfChanged(ref _viewportHeight, value); Recalc(); }
 		}
 
+		readonly IDisposable layoutSubscription;
+		bool disposed;
+		// Decode may be non-interruptible for still images. Rapid selection changes
+		// must not start a new pair of full-size allocations for every click.
+		static readonly SemaphoreSlim fullFrameSlots = new(2, 2);
+		// Only the currently selected frames are retained at original resolution.
+		FrameRequest? displayedA, displayedB;
+		readonly record struct FrameRequest(LargeThumbnailDuplicateItem Item, int Index, int Offset);
 		CancellationTokenSource? _frameExtractCts;
 		CancellationTokenSource? _loadCts;
 
@@ -281,7 +291,7 @@ namespace VDF.GUI.ViewModels {
 				compareModes.Add(mode);
 			CompareModes = new ReadOnlyObservableCollection<CompareMode>(compareModes);
 
-			this.WhenAnyValue(vm => vm.ModeSliderValue, vm => vm.SelectedCompareMode, vm => vm.ImageA, vm => vm.ImageB)
+			layoutSubscription = this.WhenAnyValue(vm => vm.ModeSliderValue, vm => vm.SelectedCompareMode, vm => vm.ImageA, vm => vm.ImageB)
 				.Throttle(TimeSpan.FromMilliseconds(16))
 				.ObserveOn(RxSchedulers.MainThreadScheduler)
 				.Subscribe(_ => Recalc());
@@ -308,7 +318,7 @@ namespace VDF.GUI.ViewModels {
 		async Task SwitchGroupAsync(bool forward) {
 			if (_groupNavigator is null || _currentGroupId is null) return;
 			var result = await _groupNavigator(_currentGroupId.Value, forward);
-			if (result is null) return;
+			if (disposed || result is null) return;
 
 			// Cancel any in-flight thumbnail / frame work for the previous group
 			_loadCts?.Cancel();
@@ -324,7 +334,7 @@ namespace VDF.GUI.ViewModels {
 				this.RaisePropertyChanged(nameof(SelectedItemA));
 				this.RaisePropertyChanged(nameof(SelectedItemB));
 
-				Items.Clear();
+				ReleaseImages();
 				foreach (var item in result.Value.Items)
 					Items.Add(item);
 			}
@@ -338,6 +348,25 @@ namespace VDF.GUI.ViewModels {
 			this.RaisePropertyChanged(nameof(ImageSingle));
 
 			await LoadThumbnailsAsync();
+		}
+
+		void ReleaseImages() {
+			SetFrame(true, null, null);
+			SetFrame(false, null, null);
+			var previous = Items.ToArray();
+			Items.Clear();
+			foreach (var item in previous) item.PublishPreview(null);
+		}
+
+		public void Dispose() {
+			if (disposed) return;
+			disposed = true;
+			layoutSubscription.Dispose();
+			_messageCts?.Cancel();
+			_messageCts?.Dispose();
+			_loadCts?.Cancel();
+			_frameExtractCts?.Cancel();
+			ReleaseImages();
 		}
 
 		bool _suppressSelectionUpdates;
@@ -382,12 +411,12 @@ namespace VDF.GUI.ViewModels {
 		void UpdateShowFrameControls() {
 			var a = SelectedItemA;
 			var b = SelectedItemB;
-			bool hasVideoA = a != null && !a.Item.ItemInfo.IsImage && a.Frames.Count > 0;
-			bool hasVideoB = b != null && !b.Item.ItemInfo.IsImage && b.Frames.Count > 0;
+			bool hasVideoA = a != null && !a.Item.ItemInfo.IsImage && a.FrameCount > 0;
+			bool hasVideoB = b != null && !b.Item.ItemInfo.IsImage && b.FrameCount > 0;
 			ShowFrameControls = hasVideoA || hasVideoB;
 
-			int maxA = hasVideoA ? a!.Frames.Count : 0;
-			int maxB = hasVideoB ? b!.Frames.Count : 0;
+			int maxA = hasVideoA ? a!.FrameCount : 0;
+			int maxB = hasVideoB ? b!.FrameCount : 0;
 			if (maxA > 0 && maxB > 0)
 				BaseThumbnailIndexMax = Math.Min(maxA, maxB) - 1;
 			else if (maxA > 0)
@@ -404,88 +433,97 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		void UpdateImages() {
-			if (ShowFrameControls) {
-				UpdateFrameImages();
-			}
-			else {
-				ImageA = SelectedItemA?.Thumbnail;
-				ImageB = SelectedItemB?.Thumbnail;
-			}
-
-			if (SelectedCompareMode != CompareMode.Single && (ImageA is null || ImageB is null))
+			if (SelectedCompareMode != CompareMode.Single && (SelectedItemA == null || SelectedItemB == null))
 				ForceSingleViewWithoutPersist();
-
-			this.RaisePropertyChanged(nameof(ImageSingle));
-			UpdateFrameLabels();
-			Recalc();
-		}
-
-		Bitmap? GetItemFrameSync(LargeThumbnailDuplicateItem? item, int baseIdx, int step) {
-			if (item == null) return null;
-			if (item.Item.ItemInfo.IsImage || item.Frames.Count == 0)
-				return item.Thumbnail;
-			if (step == 0)
-				return item.GetFrame(baseIdx) ?? item.Thumbnail;
-			return item.GetCachedOffsetFrame(baseIdx, step) ?? item.GetFrame(baseIdx) ?? item.Thumbnail;
+			UpdateFrameImages();
 		}
 
 		void UpdateFrameImages() {
-			var baseIdx = BaseThumbnailIndex;
-			var itemA = SelectedItemA;
-			var itemB = SelectedItemB;
-			var stepA = StepA;
-			var stepB = StepB;
+			if (disposed || _suppressSelectionUpdates) return;
+			_frameExtractCts?.Cancel();
+			FrameRequest? Request(LargeThumbnailDuplicateItem? item, int offset) =>
+				item == null ? null : item.Item.ItemInfo.IsImage ? new(item, 0, 0) : new(item, BaseThumbnailIndex, offset);
+			var a = Request(SelectedItemA, StepA);
+			var b = Request(SelectedItemB, StepB);
+			bool replaceA = a != displayedA;
+			bool replaceB = b != displayedB;
+			if (replaceA) SetFrame(true, null, null);
+			if (replaceB) SetFrame(false, null, null);
+			UpdateFrameLabels();
+			IsExtractingFrame = (replaceA && a.HasValue) || (replaceB && b.HasValue);
+			if (!IsExtractingFrame) return;
 
-			bool isVideoA = itemA != null && !itemA.Item.ItemInfo.IsImage && itemA.Frames.Count > 0;
-			bool isVideoB = itemB != null && !itemB.Item.ItemInfo.IsImage && itemB.Frames.Count > 0;
+			_frameExtractCts = new CancellationTokenSource();
+			_ = ExtractAsync(replaceA ? a : null, replaceB ? b : null, _frameExtractCts);
+		}
 
-			// Show cached/base frames immediately
-			ImageA = GetItemFrameSync(itemA, baseIdx, isVideoA ? stepA : 0);
-			ImageB = GetItemFrameSync(itemB, baseIdx, isVideoB ? stepB : 0);
+		void SetFrame(bool first, FrameRequest? key, Bitmap? bitmap) {
+			var old = first ? ImageA : ImageB;
+			if (first) {
+				displayedA = key;
+				ImageA = bitmap;
+			}
+			else {
+				displayedB = key;
+				ImageB = bitmap;
+			}
 			this.RaisePropertyChanged(nameof(ImageSingle));
+			old?.Dispose();
+		}
 
-			bool needExtractA = isVideoA && stepA != 0 && itemA!.GetCachedOffsetFrame(baseIdx, stepA) == null;
-			bool needExtractB = isVideoB && stepB != 0 && itemB!.GetCachedOffsetFrame(baseIdx, stepB) == null;
-
-			if (!needExtractA && !needExtractB) {
-				UpdateFrameLabels();
-				return;
+		// Cancellation also guards against publishing stale non-cancelable image decodes.
+		async Task ExtractAsync(FrameRequest? first, FrameRequest? second, CancellationTokenSource source) {
+			var token = source.Token;
+			try {
+				await Task.WhenAll(Load(first, true), Load(second, false));
+			}
+			finally {
+				if (ReferenceEquals(source, _frameExtractCts)) {
+					_frameExtractCts = null;
+					IsExtractingFrame = false;
+				}
+				source.Dispose();
 			}
 
-			_frameExtractCts?.Cancel();
-			var cts = new CancellationTokenSource();
-			_frameExtractCts = cts;
-			IsExtractingFrame = true;
-
-			_ = Task.Run(() => {
+			async Task Load(FrameRequest? key, bool side) {
+				if (key is not { } request) return;
+				Bitmap? frame = null;
+				bool entered = false;
 				try {
-					Bitmap? bmpA = needExtractA ? itemA!.ExtractFrameAtOffset(baseIdx, stepA) : null;
-					if (cts.IsCancellationRequested) return;
-					Bitmap? bmpB = needExtractB ? itemB!.ExtractFrameAtOffset(baseIdx, stepB) : null;
-					if (cts.IsCancellationRequested) return;
-
-					RxSchedulers.MainThreadScheduler.Schedule(() => {
-						if (cts.IsCancellationRequested) return;
-						if (needExtractA && bmpA != null)
-							ImageA = bmpA;
-						if (needExtractB && bmpB != null)
-							ImageB = bmpB;
-						this.RaisePropertyChanged(nameof(ImageSingle));
-						IsExtractingFrame = false;
+					await fullFrameSlots.WaitAsync(token);
+					entered = true;
+					frame = await Task.Run(() => request.Item.DecodeFrame(request.Index, request.Offset, token), token);
+					if (token.IsCancellationRequested) return;
+					if (frame == null) {
+						ShowMessage(string.Format(App.Lang["ThumbnailComparerDialog.ThumbnailLoadFailed"], 1));
+						// A seek outside the decodable range must leave the base frame
+						// available, with the label describing the actual frame shown.
+						if (request.Offset == 0) return;
+						frame = await Task.Run(() => request.Item.DecodeFrame(request.Index, 0, token), token);
+						if (frame == null || token.IsCancellationRequested) return;
+						key = request with { Offset = 0 };
+						if (side) this.RaiseAndSetIfChanged(ref _stepA, 0, nameof(StepA));
+						else this.RaiseAndSetIfChanged(ref _stepB, 0, nameof(StepB));
 						UpdateFrameLabels();
-					});
+					}
+					SetFrame(side, key, frame);
+					frame = null;
 				}
-				catch {
-					RxSchedulers.MainThreadScheduler.Schedule(() => IsExtractingFrame = false);
+				catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+				catch (Exception) {
+					if (!token.IsCancellationRequested)
+						ShowMessage(string.Format(App.Lang["ThumbnailComparerDialog.ThumbnailLoadFailed"], 1));
 				}
-			});
-
-			UpdateFrameLabels();
+				finally {
+					frame?.Dispose();
+					if (entered) fullFrameSlots.Release();
+				}
+			}
 		}
 
 		string FormatFrameLabel(LargeThumbnailDuplicateItem item, int baseIdx, int step) {
 			var name = item.FileName;
-			if (item.Item.ItemInfo.IsImage || item.Frames.Count == 0)
+			if (item.Item.ItemInfo.IsImage || item.FrameCount == 0)
 				return name;
 
 			var fps = item.Item.ItemInfo.Fps;
@@ -548,7 +586,7 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		public async Task LoadThumbnailsAsync(int maxParallel = 2) {
-			if (Items.Count == 0) return;
+			if (disposed || Items.Count == 0) return;
 
 			_loadCts?.Cancel();
 			var cts = new CancellationTokenSource();
@@ -561,6 +599,7 @@ namespace VDF.GUI.ViewModels {
 
 			try {
 				await LoadItemsWithRetry(maxParallel, 3, ct);
+				ct.ThrowIfCancellationRequested();
 
 				// Check for still-failed items
 				var failed = Items.Where(i => i.Thumbnail == null).ToList();
@@ -587,11 +626,16 @@ namespace VDF.GUI.ViewModels {
 					await LoadItemsWithRetry(maxParallel, 1, ct, failed);
 				}
 
-				IsLoadingThumbnails = false;
+				ct.ThrowIfCancellationRequested();
 				AssignDefaultSelections();
 			}
-			catch (OperationCanceledException) {
-				IsLoadingThumbnails = false;
+			catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+			finally {
+				if (ReferenceEquals(_loadCts, cts)) {
+					_loadCts = null;
+					IsLoadingThumbnails = false;
+				}
+				cts.Dispose();
 			}
 		}
 
@@ -603,38 +647,32 @@ namespace VDF.GUI.ViewModels {
 					if (itemsToLoad.Count == 0) break;
 				}
 
-				var sem = new SemaphoreSlim(maxParallel, maxParallel);
 				int done = 0;
-				int total = itemsToLoad.Count;
-
-				var tasks = itemsToLoad.Select(async item => {
-					await sem.WaitAsync(ct).ConfigureAwait(false);
+				var options = new ParallelOptions { MaxDegreeOfParallelism = maxParallel, CancellationToken = ct };
+				await Parallel.ForEachAsync(itemsToLoad, options, async (item, token) => {
+					Bitmap? preview = null;
 					try {
-						await Task.Run(() => item.LoadThumbnail(), ct).ConfigureAwait(false);
-					}
-					finally {
-						sem.Release();
-						var finished = Interlocked.Increment(ref done);
-						var p = Math.Clamp((double)finished / total, 0, 1);
-						RxSchedulers.MainThreadScheduler.Schedule(() => {
-							LoadProgress = p;
+						try { preview = item.DecodePreview(token); }
+						catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+						catch { /* Retry missing previews below. */ }
+						await Dispatcher.UIThread.InvokeAsync(() => {
+							if (ct.IsCancellationRequested) return;
+							item.PublishPreview(preview);
+							preview = null;
+							LoadProgress = (double)++done / itemsToLoad.Count;
 							this.RaisePropertyChanged(nameof(LoadProgressText));
-						});
+						}, DispatcherPriority.Background);
 					}
+					finally { preview?.Dispose(); }
 				});
-
-				await Task.WhenAll(tasks);
 			}
 		}
 	}
 
 	public sealed class LargeThumbnailDuplicateItem : ReactiveObject {
 		public DuplicateItemVM Item { get; }
-
-		public Bitmap? Thumbnail { get; set; }
-		public IReadOnlyList<Bitmap> Frames => _frames;
-		readonly List<Bitmap> _frames = new();
-		readonly Dictionary<(int, int), Bitmap?> _offsetFrameCache = new();
+		public Bitmap? Thumbnail { get; private set; }
+		internal int FrameCount => Item.ItemInfo.IsImage ? 1 : Item.ItemInfo.ThumbnailTimestamps.Count;
 
 		public string FileName => System.IO.Path.GetFileName(Item.ItemInfo.Path);
 
@@ -654,94 +692,71 @@ namespace VDF.GUI.ViewModels {
 			Item = duplicateItem;
 		}
 
-		public void LoadThumbnail() {
+		internal void PublishPreview(Bitmap? preview) {
+			var old = Thumbnail;
+			Thumbnail = preview;
+			IsLoadingThumbnail = false;
+			this.RaisePropertyChanged(nameof(Thumbnail));
+			old?.Dispose();
+		}
+
+		// The sidebar is 160x80 logical pixels. Decode its filmstrip at double
+		// density; full frames for either selected side are fetched independently.
+		internal Bitmap? DecodePreview(CancellationToken token) {
+			token.ThrowIfCancellationRequested();
+			if (Item.ItemInfo.IsImage) {
+				using var stream = File.OpenRead(Item.ItemInfo.Path);
+				using var codec = SkiaSharp.SKCodec.Create(stream);
+				if (codec == null) return null;
+				var size = codec.Info;
+				using var input = File.OpenRead(Item.ItemInfo.Path);
+				if (size.Width <= 320 && size.Height <= 160) return new Bitmap(input);
+				return size.Width > size.Height * 2L ? Bitmap.DecodeToWidth(input, 320) : Bitmap.DecodeToHeight(input, 160);
+			}
+			var count = FrameCount;
+			var previews = new List<Bitmap>(count);
 			try {
-				List<Bitmap> l = new(Item.ItemInfo.IsImage ? 1 : Item.ItemInfo.ThumbnailTimestamps.Count);
-				_frames.Clear();
-
-				if (Item.ItemInfo.IsImage) {
-					var bmp = new Bitmap(Item.ItemInfo.Path);
-					l.Add(bmp);
-					_frames.Add(bmp);
+				for (int i = 0; i < count; i++) {
+					token.ThrowIfCancellationRequested();
+					var preview = DecodeVideo(i, 0, Math.Max(1, 320 / count), token);
+					if (preview != null) previews.Add(preview);
 				}
-				else {
-					for (int i = 0; i < Item.ItemInfo.ThumbnailTimestamps.Count; i++) {
-						var b = FfmpegEngine.GetThumbnail(new FfmpegSettings {
-							File = Item.ItemInfo.Path,
-							Position = Item.ItemInfo.ThumbnailTimestamps[i],
-							GrayScale = 0,
-							Fullsize = 1
-						}, SettingsFile.Instance.ExtendedFFToolsLogging);
-						if (b != null && b.Length > 0) {
-							using var byteStream = new MemoryStream(b);
-							var bmp = new Bitmap(byteStream);
-							l.Add(bmp);
-							_frames.Add(bmp);
-						}
-					}
-				}
-
-				if (l.Count > 0)
-					Thumbnail = ImageUtils.JoinImages(l);
+				return ImageUtils.JoinImages(previews);
 			}
-			catch { }
-			finally {
-				IsLoadingThumbnail = false;
-				this.RaisePropertyChanged(nameof(Thumbnail));
-			}
+			finally { foreach (var preview in previews) preview.Dispose(); }
 		}
 
-		public Bitmap? GetFrame(int index) {
-			if (index < 0 || index >= _frames.Count)
-				return null;
-			return _frames[index];
+		internal Bitmap? DecodeFrame(int index, int offset, CancellationToken token) {
+			token.ThrowIfCancellationRequested();
+			if (Item.ItemInfo.IsImage) return new Bitmap(Item.ItemInfo.Path);
+			return DecodeVideo(index, offset, 0, token);
 		}
 
-		public Bitmap? GetCachedOffsetFrame(int thumbnailIndex, int offset) {
-			if (offset == 0) return GetFrame(thumbnailIndex);
-			var key = (thumbnailIndex, offset);
-			return _offsetFrameCache.TryGetValue(key, out var cached) ? cached : null;
-		}
-
-		public Bitmap? ExtractFrameAtOffset(int thumbnailIndex, int offset) {
-			if (offset == 0) return GetFrame(thumbnailIndex);
-
-			var key = (thumbnailIndex, offset);
-			lock (_offsetFrameCache) {
-				if (_offsetFrameCache.TryGetValue(key, out var cached))
-					return cached;
+		internal TimeSpan? FramePosition(int index, int offset) {
+			var info = Item.ItemInfo;
+			if (index < 0 || index >= info.ThumbnailTimestamps.Count) return null;
+			var position = info.ThumbnailTimestamps[index];
+			if (offset != 0) {
+				double fps = info.Fps > 0 ? info.Fps : 30;
+				position += TimeSpan.FromSeconds(offset / fps);
+				if (position < TimeSpan.Zero) position = TimeSpan.Zero;
+				if (info.Duration > TimeSpan.Zero && position > info.Duration) position = info.Duration;
 			}
+			return position;
+		}
 
-			if (Item.ItemInfo.IsImage) return GetFrame(thumbnailIndex);
-			if (thumbnailIndex < 0 || thumbnailIndex >= Item.ItemInfo.ThumbnailTimestamps.Count)
-				return null;
-
-			var fps = Item.ItemInfo.Fps;
-			if (fps <= 0) fps = 30;
-			var baseTimestamp = Item.ItemInfo.ThumbnailTimestamps[thumbnailIndex];
-			var targetTimestamp = baseTimestamp + TimeSpan.FromSeconds(offset / (double)fps);
-
-			if (targetTimestamp < TimeSpan.Zero) targetTimestamp = TimeSpan.Zero;
-			if (Item.ItemInfo.Duration > TimeSpan.Zero && targetTimestamp > Item.ItemInfo.Duration)
-				targetTimestamp = Item.ItemInfo.Duration;
-
-			var b = FfmpegEngine.GetThumbnail(new FfmpegSettings {
+		Bitmap? DecodeVideo(int index, int offset, int maxWidth, CancellationToken token) {
+			if (FramePosition(index, offset) is not { } position) return null;
+			var data = FfmpegEngine.GetThumbnail(new FfmpegSettings {
 				File = Item.ItemInfo.Path,
-				Position = targetTimestamp,
-				GrayScale = 0,
-				Fullsize = 1
-			}, SettingsFile.Instance.ExtendedFFToolsLogging);
-
-			Bitmap? bmp = null;
-			if (b != null && b.Length > 0) {
-				using var byteStream = new MemoryStream(b);
-				bmp = new Bitmap(byteStream);
-			}
-
-			lock (_offsetFrameCache) {
-				_offsetFrameCache[key] = bmp;
-			}
-			return bmp;
+				Position = position,
+				MaxWidth = maxWidth,
+				Fullsize = (byte)(maxWidth == 0 ? 1 : 0)
+			}, SettingsFile.Instance.ExtendedFFToolsLogging, token);
+			token.ThrowIfCancellationRequested();
+			if (data is not { Length: > 0 }) return null;
+			using var stream = new MemoryStream(data);
+			return new Bitmap(stream);
 		}
 	}
 }

@@ -57,8 +57,7 @@ namespace VDF.GUI.ViewModels {
 				if (keptPaths.Contains(row.ItemInfo.Path)) row.Checked = false;
 		}
 
-		public ReactiveCommand<Unit, Unit> OpenCustomSelectionCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (!await MaterializeIndexedResultsAsync()) return;
+		public ReactiveCommand<Unit, Unit> OpenCustomSelectionCommand => ReactiveCommand.Create(() => {
 			CustomSelectionView dlg = new(string.Empty);
 			dlg.Show(ApplicationHelpers.MainWindow);
 		});
@@ -97,7 +96,33 @@ namespace VDF.GUI.ViewModels {
 				return;
 			}
 
-			if (!await MaterializeIndexedResultsAsync()) return;
+			if (indexedResults is { } session) {
+				var highlighted = GetSelectedDuplicates();
+				var selected = highlighted.Count > 1 ? highlighted.Select(row => row.IndexedResultId).ToHashSet() : null;
+				try {
+					var matches = new List<SelectionChange>();
+					var all = new List<SelectionChange>();
+					string? example = await ReadIndexedOperationAsync(session, (groups, token) => {
+						string? sample = null;
+						foreach (var group in groups) {
+							var visible = group.Where(r => r.IsVisibleInFilter && (selected == null || selected.Contains(r.IndexedResultId))).ToList();
+							if (visible.Count == 0) continue;
+							var hit = visible.Where(row => interpreter(row.ItemInfo)).ToList();
+							if (hit.Count == visible.Count) sample ??= visible[0].ItemInfo.Path;
+							foreach (var row in hit.Where(row => !row.Checked))
+								(hit.Count == visible.Count ? all : matches).Add(SelectionChange.Capture(row, true));
+						}
+						return sample;
+					});
+					if (example != null && await MessageBoxService.Show(
+						$"There are groups where all items match your expression, for example '{example}'.{Environment.NewLine}{Environment.NewLine}Do you want to have all items checked (Yes)? Or do you want to have NO items in these groups checked (No)?",
+						MessageBoxButtons.Yes | MessageBoxButtons.No) == MessageBoxButtons.Yes)
+						matches.AddRange(all);
+					if (session == indexedResults) ApplyIndexedChecks(session, matches, undo: false);
+				}
+				catch (Exception ex) { await MessageBoxService.Show(ex.Message); }
+				return;
+			}
 			var groups = ScopedDuplicates()
 							.Where(d => d.IsVisibleInFilter)
 							.GroupBy(d => d.ItemInfo.GroupId)
@@ -205,8 +230,8 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsWithPromptCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (!await MaterializeIndexedResultsAsync()) return;
-			var doDelete = CheckedItemsToDelete;
+			var origin = indexedResults;
+			var doDelete = await ReadCheckedItemsAsync(forDeletion: true);
 			if (doDelete.Count == 0) {
 				await MessageBoxService.Show(App.Lang["Message.NoMatchingDuplicates"]);
 				return;
@@ -214,40 +239,40 @@ namespace VDF.GUI.ViewModels {
 			MessageBoxButtons? dlgResult = await MessageBoxService.Show(App.Lang["Message.DeleteFromDiskPrompt"],
 				MessageBoxButtons.Yes | MessageBoxButtons.No | MessageBoxButtons.Cancel,
 				defaultButton: MessageBoxButtons.Cancel);
-			if (dlgResult is MessageBoxButtons.Yes or MessageBoxButtons.No)
+			if (origin == indexedResults && dlgResult is MessageBoxButtons.Yes or MessageBoxButtons.No)
 				await DeleteInternal(fromDisk: dlgResult == MessageBoxButtons.Yes, toDelete: doDelete);
 		});
 
 		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: true);
+			await DeleteInternal(fromDisk: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> DeleteCheckedItemsPermanentlyCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: true, permanently: true);
+			await DeleteInternal(fromDisk: true, permanently: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> RemoveCheckedItemsFromListCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false);
+			await DeleteInternal(fromDisk: false);
 		});
 
 		public ReactiveCommand<Unit, Unit> RemoveCheckedItemsFromListAndBlacklistCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, blackList: true);
+			await DeleteInternal(fromDisk: false, blackList: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, createSymbolLinksInstead: true);
+			await DeleteInternal(fromDisk: false, createSymbolLinksInstead: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsAndBlacklistCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, blackList: true, createSymbolLinksInstead: true);
+			await DeleteInternal(fromDisk: false, blackList: true, createSymbolLinksInstead: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> CreateHardLinksForCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, createHardLinksInstead: true);
+			await DeleteInternal(fromDisk: false, createHardLinksInstead: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> CreateHardLinksForCheckedItemsAndBlacklistCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (await MaterializeIndexedResultsAsync()) await DeleteInternal(fromDisk: false, blackList: true, createHardLinksInstead: true);
+			await DeleteInternal(fromDisk: false, blackList: true, createHardLinksInstead: true);
 		});
 
 		public ReactiveCommand<Unit, Unit> ExportCheckedItemsCleanupDryRunReportCommand => ReactiveCommand.CreateFromTask(async () => {
@@ -272,6 +297,7 @@ namespace VDF.GUI.ViewModels {
 		});
 
 		public ReactiveCommand<Unit, Unit> CopyCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			var origin = indexedResults;
 			var result = await Utils.PickerDialogUtils.OpenDialogPicker(
 				new FolderPickerOpenOptions() {
 					Title = App.Lang["Dialog.SelectFolder"]
@@ -279,30 +305,68 @@ namespace VDF.GUI.ViewModels {
 
 			if (result == null || result.Count == 0) return;
 
-			if (!await MaterializeIndexedResultsAsync()) return;
-			var selectedItems = Duplicates.Where(s => s.Checked).ToList();
-			if (selectedItems.Count == 0) return;
-
+			if (origin != indexedResults || origin?.RefreshRequired == true || pendingDeletion != null) return;
+			var completion = pendingDeletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 			IsBusy = true;
-			IsBusyOverlayText = string.Format(App.Lang["Busy.Copying"], 0, selectedItems.Count);
-			int errorCounter;
-			var renames = new List<(DuplicateItemVM Item, string NewPath)>();
 			try {
-				errorCounter = await Task.Run(() =>
-					Utils.FileUtils.CopyFile(selectedItems, result[0], true, false, renames,
-						(done, total) => Dispatcher.UIThread.Post(() =>
-							IsBusyOverlayText = string.Format(App.Lang["Busy.Copying"], done, total))));
+				int errors = 0;
+				void Report(int done, int total) => Dispatcher.UIThread.Post(() =>
+					IsBusyOverlayText = string.Format(App.Lang["Busy.Copying"], done, total));
+				if (origin != null) {
+					var ids = await ReadIndexedOperationAsync(origin, (groups, _) => {
+						var selected = groups.SelectMany(g => g).Where(r => r.Checked).Select(r => r.IndexedResultId).ToList();
+						selected.Sort();
+						return selected;
+					}, onlyChecked: true);
+					if (ids.Count == 0) return;
+					Report(0, ids.Count);
+					await EditIndexedRowsAsync(origin, copies: CopyIndexedRows(() => origin.Index, ids, result[0], Report, n => errors += n));
+				}
+				else {
+					var items = Duplicates.Where(s => s.Checked).ToList();
+					if (items.Count == 0) return;
+					Report(0, items.Count);
+					var renames = new List<(DuplicateItemVM Item, string NewPath)>();
+					errors = await Task.Run(() => Utils.FileUtils.CopyFile(items, result[0], true, false, renames, Report));
+					foreach (var (item, name) in renames) item.ItemInfo.Path = name;
+				}
+				if (errors > 0) await MessageBoxService.Show(App.Lang["Message.CopyFailed"]);
 			}
+			catch (Exception ex) { await MessageBoxService.Show(ex.Message); }
 			finally {
+				pendingDeletion = null;
+				completion.TrySetResult();
 				IsBusy = false;
+				if (origin != null) StartIndexedPathsIfIdle(origin);
 			}
-			foreach (var (item, newPath) in renames)
-				item.ItemInfo.Path = newPath;
-			if (errorCounter > 0)
-				await MessageBoxService.Show(App.Lang["Message.CopyFailed"]);
 		});
 
+		// Enumerated exactly once under the index worker lock. Preserve per-row
+		// copy semantics and original collision suffix order without retaining
+		// every copied VM, source path and destination path at the same time.
+		internal static IEnumerable<(long Id, string Path)> CopyIndexedRows(Func<DiskResultIndex> index, List<long> ids,
+			string destination, Action<int, int> report, Action<int> failed) {
+			int done = 0;
+			using var read = index().Connection.CreateCommand();
+			read.CommandText = "SELECT path FROM rows WHERE id=$id";
+			var key = read.Parameters.Add("$id", Microsoft.Data.Sqlite.SqliteType.Integer);
+			foreach (var batch in ids.Chunk(256)) {
+				var items = new List<DuplicateItemVM>(batch.Length);
+				foreach (long id in batch) {
+					key.Value = id;
+					var path = read.ExecuteScalar() as string ?? throw new IOException("Copy source no longer exists in the result list.");
+					items.Add(new DuplicateItemVM(new DuplicateItem { Path = path }) { IndexedResultId = id });
+				}
+				var renames = new List<(DuplicateItemVM Item, string NewPath)>();
+				failed(Utils.FileUtils.CopyFile(items, destination, true, false, renames));
+				done += batch.Length;
+				report(done, ids.Count);
+				foreach (var pair in renames) yield return (pair.Item.IndexedResultId, pair.NewPath);
+			}
+		}
+
 		public ReactiveCommand<Unit, Unit> MoveCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			var origin = indexedResults;
 			if (!await EnsureConfiguredDatabase()) return;
 			var result = await Utils.PickerDialogUtils.OpenDialogPicker(
 				new FolderPickerOpenOptions() {
@@ -311,15 +375,16 @@ namespace VDF.GUI.ViewModels {
 
 			if (result == null || result.Count == 0) return;
 
-			if (!await MaterializeIndexedResultsAsync()) return;
-			var selectedItems = Duplicates.Where(s => s.Checked).ToList();
-			if (selectedItems.Count == 0) return;
-
+			var selectedItems = await ReadCheckedItemsAsync(forDeletion: false, uniquePaths: true);
+			if (selectedItems.Count == 0 || origin != indexedResults || origin?.RefreshRequired == true || pendingDeletion != null) return;
+			var completion = pendingDeletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 			IsBusy = true;
 			IsBusyOverlayText = string.Format(App.Lang["Busy.Moving"], 0, selectedItems.Count);
 			int errorCounter;
 			var renames = new List<(DuplicateItemVM Item, string NewPath)>();
 			try {
+				if (origin != null) await EnsurePrivateIndexAsync(origin);
+				if (origin != indexedResults) return;
 				errorCounter = await Task.Run(() => {
 					// Database entries must be resolved by the OLD path, before the move.
 					var dbEntries = new Dictionary<DuplicateItemVM, FileEntry>(ReferenceEqualityComparer<DuplicateItemVM>.Instance);
@@ -337,22 +402,44 @@ namespace VDF.GUI.ViewModels {
 					return errors;
 				});
 			}
-			finally {
-				IsBusy = false;
+			catch (Exception ex) {
+				errorCounter = 1;
+				await MessageBoxService.Show(ex.Message);
 			}
-			foreach (var (item, newPath) in renames)
-				item.ItemInfo.Path = newPath;
+			finally {
+				try {
+					if (origin == indexedResults && renames.Count != 0) {
+						var moves = renames.ToDictionary(pair => pair.Item.ItemInfo.Path, pair => pair.NewPath, PathComparer.ForCurrentPlatform);
+						if (origin != null) await EditIndexedRowsAsync(origin, moves: moves);
+						else foreach (var row in Duplicates)
+							if (moves.TryGetValue(row.ItemInfo.Path, out var path)) row.ItemInfo.Path = path;
+					}
+				}
+				catch (Exception ex) { await MessageBoxService.Show(ex.Message); }
+				finally { pendingDeletion = null; completion.TrySetResult(); IsBusy = false; if (origin != null) StartIndexedPathsIfIdle(origin); }
+			}
 			if (errorCounter > 0)
 				await MessageBoxService.Show(App.Lang["Message.MoveFailed"]);
 		});
 
-		internal void RunCustomSelection(CustomSelectionData data) {
+		internal async Task RunCustomSelectionAsync(CustomSelectionData data) {
+			if (indexedResults is { } session) {
+				var highlighted = GetSelectedDuplicates();
+				var copy = JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes(data, GuiJsonContext.Default.CustomSelectionData),
+					GuiJsonContext.Default.CustomSelectionData)!;
+				try {
+					var changes = await ReadIndexedOperationAsync(session, (groups, token) => PlanCustomChecks(groups, copy, highlighted));
+					ApplyIndexedChecks(session, changes, undo: false);
+				}
+				catch (Exception ex) { await MessageBoxService.Show(ex.Message); }
+				return;
+			}
 			using var undoBatch = BeginSelectionUndoBatch();
 			ApplyCustomSelection(ScopedDuplicates(), data);
 			PreserveAutomaticKeepers();
 		}
 
-		internal static void ApplyCustomSelection(IEnumerable<DuplicateItemVM> source, CustomSelectionData data) {
+		static IEnumerable<DuplicateItemVM> EligibleCustomRows(IEnumerable<DuplicateItemVM> source, CustomSelectionData data) {
 			IEnumerable<DuplicateItemVM> dups = source.Where(x => x.IsVisibleInFilter);
 			if (data.IgnoreGroupsWithCheckedItems) {
 				HashSet<Guid> blackList = new();
@@ -389,6 +476,11 @@ namespace VDF.GUI.ViewModels {
 				return true;
 			});
 
+			return dups;
+		}
+
+		internal static void ApplyCustomSelection(IEnumerable<DuplicateItemVM> source, CustomSelectionData data) {
+			var dups = EligibleCustomRows(source, data);
 			// Same-path overlap can span distinct groups. Retain original order
 			// when merging those candidates and keep the cross-group exception.
 			var eligible = dups.Select((row, index) => (row, index)).ToArray();

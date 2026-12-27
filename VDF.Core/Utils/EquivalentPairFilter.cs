@@ -41,21 +41,17 @@ namespace VDF.Core.Utils {
 					.ToList();
 				if (members.Count < 2) continue;
 
-				var blockedPairs = new HashSet<PathPair>();
-				if (!includeImagePairs || !members.All(m => m.IsImage))
-					for (int left = 0; left < members.Count - 1; left++) {
-						token.ThrowIfCancellationRequested();
-						for (int right = left + 1; right < members.Count; right++) {
-							if (includeImagePairs && members[left].IsImage && members[right].IsImage) continue;
-							var pair = new PathPair(members[left].Path, members[right].Path);
-							if (!equivalentPairs.Contains(pair)) blockedPairs.Add(pair);
-						}
-					}
-
-				var components = PairBlacklistFilter.ComputeCompatibleGroups(
-					members.Select(item => item.Path).ToList(), blockedPairs);
-				bool unchanged = components.Count == 1 && components[0].Count == members.Count;
+				bool Excluded(int left, int right) {
+					var a = members[left];
+					var b = members[right];
+					return RetentionVariantPairFilter.ShouldKeepBoth(a.Path, b.Path) ||
+						(!(includeImagePairs && a.IsImage && b.IsImage) && !equivalentPairs.Contains(new PathPair(a.Path, b.Path)));
+				}
+				IEnumerable<List<int>> components = includeImagePairs && members.All(m => m.IsImage) && !members.Any(m => RetentionVariantPairFilter.IsMarkedVariantPath(m.Path))
+					? [Enumerable.Range(0, members.Count).ToList()]
+					: PairBlacklistFilter.Partition(members.Count, Excluded, token);
 				foreach (var component in components.Where(component => component.Count >= 2)) {
+					bool unchanged = component.Count == members.Count;
 					Guid groupId = unchanged ? group.Key : Guid.NewGuid();
 					foreach (int index in component)
 						retained.Add(unchanged

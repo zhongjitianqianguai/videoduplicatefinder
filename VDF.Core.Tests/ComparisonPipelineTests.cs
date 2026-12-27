@@ -108,6 +108,22 @@ public sealed class ComparisonPipelineTests : IDisposable {
 	}
 
 	[Fact]
+	public void CandidateIndex_StillRejectsVariantsAndReversedPairsBeforeClustering() {
+		var same = Enumerable.Repeat((byte)100, 1024).ToArray();
+		var original = Add("movie.png", same);
+		var processed = Add("movie.lada.png", same);
+		var unrelated = Add("other.png", same);
+		string Alias(string path) => PathComparer.ForCurrentPlatform.Equals("a", "A") ? path.ToUpperInvariant() : path;
+		engine.PairBlacklist.Add(new PathPair(Alias(unrelated.Path), Alias(original.Path)));
+		engine.PairBlacklist.Add(new PathPair(Alias(unrelated.Path), Alias(processed.Path)));
+		engine.ScanForDuplicates();
+		Assert.Empty(engine.Duplicates);
+		engine.PairBlacklist.Remove(new PathPair(processed.Path, unrelated.Path));
+		engine.ScanForDuplicates();
+		Assert.Equal(new[] { processed.Path, unrelated.Path }.Order(), engine.Duplicates.Select(item => item.Path).Order());
+	}
+
+	[Fact]
 	public void Incremental_PreservesMirrorDirectionAndPairBlacklist() {
 		var frame = new byte[1024];
 		new Random(5588).NextBytes(frame);
@@ -235,6 +251,29 @@ public sealed class ComparisonPipelineTests : IDisposable {
 }
 
 public sealed class ComparisonAlgorithmTests {
+	[Fact]
+	public void DiskBackedSimilarityGraph_PreservesEveryEdgeAndPruningOrder() {
+		using var dense = new ScanEngine.SimilarityGraph(257);
+		using var disk = new ScanEngine.SimilarityGraph(257, memoryLimit: 0);
+		Assert.False(dense.UsesDisk);
+		Assert.True(disk.UsesDisk);
+		var random = new Random(4803);
+		for (int i = 0; i < 257; i++)
+			for (int j = i + 1; j < 257; j++) {
+				if (random.Next(100) > 43) continue;
+				dense.Connect(i, j);
+				disk.Connect(i, j);
+			}
+		for (int i = 0; i < 257; i++)
+			for (int j = 0; j < 257; j++)
+				Assert.Equal(dense.Connected(i, j), disk.Connected(i, j));
+		var a = Enumerable.Range(0, 257).ToList();
+		var b = a.ToList();
+		var pause = new PauseTokenSource();
+		Assert.Equal(dense.Prune(a, false, pause, default), disk.Prune(b, false, pause, default));
+		Assert.Equal(a, b);
+	}
+
 	[Fact]
 	public void MajorityPruning_MatchesReferenceForRepeatedRemovalsAndTies() {
 		var random = new Random(781);

@@ -602,14 +602,6 @@ namespace VDF.Core {
 				throw new IOException("The scan database could not be loaded.");
 			if (DatabaseUtils.DbVersion < 2)
 				Settings.UsePHashing = false;
-			Dictionary<string, FileIdentity>? baseline = null;
-			if (incremental) {
-				baseline = new Dictionary<string, FileIdentity>(
-					CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-				foreach (FileEntry entry in DatabaseUtils.Database)
-					baseline[entry.Path] = GetFileIdentity(entry);
-			}
-
 			int oldFileCount = DatabaseUtils.Database.Count;
 			HashSet<string>? enumeratedPaths = incremental ? new(
 				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) : null;
@@ -641,13 +633,14 @@ namespace VDF.Core {
 						Logger.Instance.Info($"Skipped file '{file}' because of {e}");
 						continue;
 					}
-					enumeratedPaths?.Add(fEntry.Path);
-					bool isNewOrChanged = incremental &&
-						(!baseline!.TryGetValue(fEntry.Path, out FileIdentity identity) ||
-							!HasSameFileIdentity(identity, fEntry));
+					// First observation compares against the original row in the database.
+					// Overlapping roots cannot undo a previously observed change. Reuse
+					// the cached path for unchanged files instead of pinning two strings.
+					bool isNewOrChanged = false;
 					if (!DatabaseUtils.Database.TryGetValue(fEntry, out var dbEntry)) {
 						DatabaseUtils.Database.Add(fEntry);
 						DatabaseUtils.MarkDirty();
+						isNewOrChanged = true;
 					}
 					else if (!TryPreserveExistingFileEntry(dbEntry, fEntry)) {
 						// -> Modified or different file
@@ -655,16 +648,18 @@ namespace VDF.Core {
 						DatabaseUtils.Database.Add(fEntry);
 						DatabaseUtils.MarkDirty();
 						unchangedInvalidMedia.Remove(fEntry.Path);
+						isNewOrChanged = true;
 					}
 					else if (incremental && !Settings.AlwaysRetryFailedSampling && dbEntry.mediaInfo == null && dbEntry.Flags.Has(EntryFlags.InvalidMediaContent))
-						unchangedInvalidMedia.Add(fEntry.Path);
+						unchangedInvalidMedia.Add(dbEntry.Path);
 					else if (incremental && !hasProbeRetry && !dbEntry.IsImage &&
 						(dbEntry.mediaInfo == null || dbEntry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending)) &&
 						(Settings.AlwaysRetryFailedSampling || !dbEntry.Flags.Has(EntryFlags.ThumbnailError) ||
 							dbEntry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending)) &&
 						!InvalidEntry(dbEntry, out _, out _))
 						hasProbeRetry = true;
-					if (isNewOrChanged)
+					enumeratedPaths?.Add(isNewOrChanged ? fEntry.Path : dbEntry!.Path);
+					if (incremental && isNewOrChanged)
 						lastIncrementalPaths.Add(fEntry.Path);
 				}
 				if (incremental)
@@ -674,7 +669,10 @@ namespace VDF.Core {
 			if (incremental && !cancellationToken.IsCancellationRequested) {
 				try {
 					enumeratedForGather = enumeratedPaths;
-					var (checkedPaths, skippedPaths) = ReconcileRemovedPaths(baseline!.Keys.Where(path => LiveBlacklist?.MatchesFile(path) != true), enumeratedPaths!,
+					// New and replaced rows are all in enumeratedPaths. Only old rows
+					// can be misses, so no copy of the pre-scan database is necessary.
+					var (checkedPaths, skippedPaths) = ReconcileRemovedPaths(DatabaseUtils.Database.Select(entry => entry.Path)
+						.Where(path => LiveBlacklist?.MatchesFile(path) != true), enumeratedPaths!,
 						successfullyEnumeratedRoots!, lastRemovedPaths, deferredRemovedPaths,
 						Settings.IncludeSubDirectories, null, cancellationToken);
 					Logger.Instance.Info($"Incremental removal check: {checkedPaths:N0} existence checks, " +
@@ -703,6 +701,8 @@ namespace VDF.Core {
 			var pending = new HashSet<string>(pendingRemovals.Comparer);
 			var deferred = new HashSet<string>(deferredRemovals.Comparer);
 			var probes = new HashSet<string>(pendingRemovals.Comparer);
+			string? previousFolder = null;
+			bool previousInScope = false;
 			foreach (string path in pendingRemovals)
 				if (!enumeratedPaths.Contains(path) && !QueueCheck(path)) deferred.Add(path);
 			foreach (string path in baselinePaths) {
@@ -724,8 +724,13 @@ namespace VDF.Core {
 
 			bool QueueCheck(string path) {
 				cancellationToken.ThrowIfCancellationRequested();
-				string? folder = Path.GetDirectoryName(path);
-				if (folder != null && scannedRoots.Any(root => IsInRoot(folder, root))) {
+				// The scan roots are immutable for this reconciliation pass. Consecutive
+				// siblings can share the scope check, never the actual existence check.
+				if (string.IsNullOrEmpty(previousFolder) || !Path.GetDirectoryName(path.AsSpan()).SequenceEqual(previousFolder)) {
+					previousFolder = Path.GetDirectoryName(path);
+					previousInScope = previousFolder != null && scannedRoots.Any(root => IsInRoot(previousFolder, root));
+				}
+				if (previousInScope) {
 					checkedPaths++;
 					probes.Add(path);
 					return true;
@@ -751,7 +756,7 @@ namespace VDF.Core {
 
 		bool CanReuseEnumeration(FileEntry entry) {
 			if (enumeratedForGather?.Contains(entry.Path) != true || lastIncrementalPaths.Contains(entry.Path) ||
-				entry.mediaInfo == null || entry.grayBytes is not { Count: > 0 } ||
+				entry.mediaInfo == null || entry.FrameCount == 0 ||
 				entry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending | EntryFlags.ThumbnailError))
 				return false;
 			if (entry.IsImage) return true;
@@ -901,7 +906,7 @@ namespace VDF.Core {
 			return false;
 		}
 		bool InvalidEntryForDuplicateCheck(FileEntry entry) =>
-			entry.invalid || entry.mediaInfo == null || entry.Flags.Has(EntryFlags.ThumbnailError) || (!entry.IsImage && entry.grayBytes.Count < Settings.ThumbnailCount);
+			entry.invalid || entry.mediaInfo == null || entry.Flags.Has(EntryFlags.ThumbnailError) || (!entry.IsImage && entry.FrameCount < Settings.ThumbnailCount);
 
 		public static Task<bool> LoadDatabase() => Task.Run(DatabaseUtils.LoadDatabase);
 		public static Task<bool> LoadDatabase(string? customDatabaseFolder) =>
@@ -995,9 +1000,9 @@ namespace VDF.Core {
 				}
 				await Parallel.ForEachAsync(DatabaseUtils.Database, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = parallelism }, (entry, token) => {
 					pauseTokenSource.WaitWhilePaused(token);
-					var before = (entry.Flags, entry.mediaInfo, entry.grayBytes?.Count, entry.PHashes?.Count, entry.AudioFingerprint, entry.DateCreated);
+					var before = (entry.Flags, entry.mediaInfo, entry.FrameCount, entry.HashCount, entry.AudioFingerprint, entry.DateCreated);
 					void TrackChanges() {
-						var after = (entry.Flags, entry.mediaInfo, entry.grayBytes?.Count, entry.PHashes?.Count, entry.AudioFingerprint, entry.DateCreated);
+						var after = (entry.Flags, entry.mediaInfo, entry.FrameCount, entry.HashCount, entry.AudioFingerprint, entry.DateCreated);
 						if (before == after) return;
 						DatabaseUtils.MarkDirty();
 						before = after;
@@ -1043,7 +1048,7 @@ namespace VDF.Core {
 							lock (DatabaseUtils.SyncRoot) entry.Flags.Set(EntryFlags.ProbeComparisonPending);
 							recoveredProbes.Add(entry);
 						}
-						if (!recovering && Settings.IncludeNonExistingFiles && entry.grayBytes?.Count > 0 && (entry.IsImage || entry.mediaInfo != null)) {
+						if (!recovering && Settings.IncludeNonExistingFiles && entry.FrameCount > 0 && (entry.IsImage || entry.mediaInfo != null)) {
 							bool hasAllInformation = entry.IsImage;
 							if (!hasAllInformation) {
 								hasAllInformation = true;
@@ -1106,13 +1111,7 @@ namespace VDF.Core {
 							FinishEntry(string.Empty, skipped);
 							return ValueTask.CompletedTask;
 						}
-						// This is for people upgrading from an older VDF version
-						// Or if you create a new database, start and immediately stop the scan and then try to scan again
-						entry.grayBytes ??= new Dictionary<double, byte[]?>();
-						entry.PHashes ??= new Dictionary<double, ulong?>();
-
-
-						if (entry.IsImage && entry.grayBytes.Count == 0) {
+						if (entry.IsImage && entry.FrameCount == 0) {
 							var probe = EnterProbe(entry.Path, token);
 							try {
 								if (!GetGrayBytesFromImage(
@@ -1146,8 +1145,11 @@ namespace VDF.Core {
 									},
 									cancellationToken: token))
 								entry.invalid = true;
-							else if (recovering) {
-								lock (DatabaseUtils.SyncRoot) entry.Flags.Set(EntryFlags.ThumbnailError, false);
+							else if (recovering || entry.FrameCount > totalSamples && before.FrameCount != entry.FrameCount) {
+								lock (DatabaseUtils.SyncRoot) {
+									if (recovering) entry.Flags.Set(EntryFlags.ThumbnailError, false);
+									if (entry.FrameCount > totalSamples) entry.TrimSamplingCapacity();
+								}
 							}
 						}
 
@@ -1523,8 +1525,31 @@ namespace VDF.Core {
 			var images = new ComparisonCandidates();
 			var videos = new ComparisonCandidates();
 			var changed = incrementalScanActive ? new bool[scanList.Count] : null;
+			// A blacklist match requires both endpoints. Mark possible endpoints
+			// with a bounded hash table. Collisions only add exact checks. The
+			// implicit retain-both rule needs just one marked path.
+			const byte explicitPair = 1, retentionVariant = 2;
+			var exclusions = new byte[scanList.Count];
+			var pairsAtStart = PairBlacklist;
+			int originalCount = pairsAtStart.Count;
+			bool indexPairs = originalCount > 0 && originalCount <= 131072 &&
+				pairsAtStart.Comparer == EqualityComparer<PathPair>.Default;
+			int slots = indexPairs ? (int)BitOperations.RoundUpToPowerOf2((uint)Math.Clamp(originalCount * 32, 256, 1 << 20)) : 0;
+			var endpoints = indexPairs ? new System.Collections.BitArray(slots) : null;
+			int Slot(string path) => PathComparer.ForCurrentPlatform.GetHashCode(path) & (slots - 1);
+			if (endpoints != null) {
+				int visitedPairs = 0;
+				foreach (var pair in pairsAtStart) {
+					if ((visitedPairs++ & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+					endpoints[Slot(pair.First)] = endpoints[Slot(pair.Second)] = true;
+				}
+			}
 			foreach (var entry in scanList) {
 				if ((entry.compareIndex & 255) == 0) pauseTokenSource.WaitWhilePaused(token);
+				if (originalCount > 0 && (endpoints == null || endpoints[Slot(entry.Path)]))
+					exclusions[entry.compareIndex] |= explicitPair;
+				if (RetentionVariantPairFilter.IsMarkedVariantPath(entry.Path))
+					exclusions[entry.compareIndex] |= retentionVariant;
 				bool isChanged = changed != null && lastIncrementalPaths.Contains(entry.Path);
 				if (changed != null) changed[entry.compareIndex] = isChanged;
 				(entry.IsImage ? images : videos).Add(entry, isChanged);
@@ -1612,6 +1637,7 @@ namespace VDF.Core {
 			void CompareEntry(FileEntry entry, ComparisonCandidates? linear, int row) {
 				pauseTokenSource.WaitWhilePaused(token);
 				bool changedOnly = changed != null && !changed[entry.compareIndex];
+				byte entryMask = exclusions[entry.compareIndex];
 				bool image = entry.IsImage;
 				double seconds = image ? 0 : entry.mediaInfo!.Duration.TotalSeconds;
 				double tolerance = image ? 0 : Settings.GetDurationToleranceSeconds(seconds);
@@ -1650,7 +1676,11 @@ namespace VDF.Core {
 							!SameFolderAtDepth(entry.Folder, other.Folder, Settings.SameFolderDepth)) continue;
 						if (Settings.FolderMatchMode == FolderMatchMode.DifferentFolderOnly &&
 							SameFolderAtDepth(entry.Folder, other.Folder, Settings.SameFolderDepth)) continue;
-						if (IsPairBlacklisted(entry.Path, other.Path)) continue;
+						byte otherMask = exclusions[other.compareIndex];
+						bool checkEarly = ((entryMask | otherMask) & retentionVariant) != 0 ||
+							(entryMask & otherMask & explicitPair) != 0 ||
+							!ReferenceEquals(PairBlacklist, pairsAtStart) || PairBlacklist.Count != originalCount;
+						if (checkEarly && IsPairBlacklisted(entry.Path, other.Path)) continue;
 
 						bool duplicate = CheckIfDuplicate(entry, null, null, other, out float difference, boundImage: true);
 						DuplicateFlags flags = DuplicateFlags.None;
@@ -1666,7 +1696,9 @@ namespace VDF.Core {
 								difference = flippedDifference;
 							}
 						}
-						if (!duplicate) continue;
+						// Recheck hits skipped by the index in case pairs changed
+						// without changing the total count during comparison.
+						if (!duplicate || (!checkEarly && IsPairBlacklisted(entry.Path, other.Path))) continue;
 						if (Settings.ExcludeHardLinks && entry.FileSize == other.FileSize &&
 							(image || entry.mediaInfo!.Duration == other.mediaInfo!.Duration) &&
 							HardLinkUtils.AreSameFile(entry.Path, other.Path)) continue;
@@ -2091,10 +2123,30 @@ namespace VDF.Core {
 			return totalBits;
 		}
 
-		internal sealed class SimilarityGraph(int count) {
-			// Store each undirected edge once. The diagonal is implicit.
-			readonly ulong[] bits = new ulong[checked((int)(((long)count * (count - 1) / 2 + 63) / 64))];
-			readonly int[] degrees = new int[count];
+		internal sealed class SimilarityGraph : IDisposable {
+			readonly ulong[]? bits;
+			readonly System.IO.MemoryMappedFiles.MemoryMappedViewAccessor? mapped;
+			readonly int[] degrees;
+			internal bool UsesDisk => mapped != null;
+
+			internal SimilarityGraph(int count, long memoryLimit = 64L * 1024 * 1024) {
+				degrees = new int[count];
+				long words = ((long)count * (count - 1) / 2 + 63) / 64;
+				if (words <= memoryLimit / sizeof(ulong) && words <= Array.MaxLength) {
+					bits = new ulong[words];
+					return;
+				}
+				// A temporary file backs the same exact graph for exceptional groups.
+				// Mapping the whole file avoids reserving this many bytes of GC heap.
+				using var file = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+					FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+				using var mapping = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+					file, null, words * sizeof(ulong), System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite,
+					HandleInheritability.None, leaveOpen: true);
+				mapped = mapping.CreateViewAccessor();
+			}
+
+			public void Dispose() => mapped?.Dispose();
 
 			static long Edge(int a, int b) {
 				if (a < b) (a, b) = (b, a);
@@ -2103,15 +2155,23 @@ namespace VDF.Core {
 
 			public void Connect(int a, int b) {
 				long index = Edge(a, b);
-				bits[index >> 6] |= 1UL << (int)(index & 63);
+				ulong mask = 1UL << (int)(index & 63);
+				if (bits != null) bits[index >> 6] |= mask;
+				else {
+					// Reverse both endpoints for sequential writes in the i<j loop.
+					index = Edge(degrees.Length - a - 1, degrees.Length - b - 1);
+					long offset = (index >> 6) * sizeof(ulong);
+					mapped!.Write(offset, mapped.ReadUInt64(offset) | (1UL << (int)(index & 63)));
+				}
 				degrees[a]++;
 				degrees[b]++;
 			}
 
 			public bool Connected(int a, int b) {
 				if (a == b) return true;
-				long index = Edge(a, b);
-				return (bits[index >> 6] & (1UL << (int)(index & 63))) != 0;
+				long index = bits != null ? Edge(a, b) : Edge(degrees.Length - a - 1, degrees.Length - b - 1);
+				ulong word = bits != null ? bits[index >> 6] : mapped!.ReadUInt64((index >> 6) * sizeof(ulong));
+				return (word & (1UL << (int)(index & 63))) != 0;
 			}
 
 			// The first pass starts with the degrees counted while building the graph.
@@ -2176,7 +2236,7 @@ namespace VDF.Core {
 				for (int i = 0; i < n; i++)
 					entries[i] = matches[members[i].Path].Entry;
 
-				var graph = new SimilarityGraph(n);
+				using var graph = new SimilarityGraph(n);
 				for (int i = 0; i < n; i++) {
 					pauseTokenSource.WaitWhilePaused(token);
 					for (int j = i + 1; j < n; j++) {
@@ -2275,19 +2335,21 @@ namespace VDF.Core {
 			int splitGroups = 0;
 			foreach (var group in Duplicates.GroupBy(item => item.GroupId)) {
 				var members = group.ToList();
-				var compatible = PairBlacklistFilter.ComputeCompatibleGroups(
-					members.Select(item => item.Path).ToList(), PairBlacklist);
-				bool unchanged = compatible.Count == 1 && compatible[0].Count == members.Count;
-				if (unchanged) {
-					rebuilt.UnionWith(members);
-					continue;
-				}
-				splitGroups++;
-				foreach (var subgroup in compatible.Where(subgroup => subgroup.Count >= 2)) {
+				var compatible = PairBlacklistFilter.EnumerateCompatibleGroups(
+					members.Select(item => item.Path).ToList(), PairBlacklist, cancelationTokenSource.Token);
+				bool unchanged = false;
+				foreach (var subgroup in compatible) {
+					if (subgroup.Count == members.Count) {
+						rebuilt.UnionWith(members);
+						unchanged = true;
+						break;
+					}
+					if (subgroup.Count < 2) continue;
 					var subgroupId = Guid.NewGuid();
 					foreach (int index in subgroup)
 						rebuilt.Add(members[index].CloneForGroup(subgroupId));
 				}
+				if (!unchanged) splitGroups++;
 			}
 			Duplicates = rebuilt;
 			if (splitGroups > 0)

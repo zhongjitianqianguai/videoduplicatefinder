@@ -124,7 +124,7 @@ app.MapGet("/thumbnail/hq", async (HttpContext ctx, ScanService scan) => {
 
 	var jpeg = await scan.HqThumbnails.GetAsync(cacheKey,
 		token => ReferenceEquals(scan.FindResult(path), item) ? ScanEngine.ExtractThumbnailJpeg(path, position, width, quality, token) : null,
-		ctx.RequestAborted);
+		ctx.RequestAborted, path);
 	if (!ReferenceEquals(scan.FindResult(path), item)) { ctx.Response.StatusCode = 404; return; }
 	if (jpeg is not { Length: > 0 }) { ctx.Response.StatusCode = 204; return; }
 
@@ -150,7 +150,7 @@ app.MapGet("/thumbnail/full", async (HttpContext ctx, ScanService scan) => {
 
 	var jpeg = await scan.FullThumbnails.GetAsync(cacheKey,
 		token => ReferenceEquals(scan.FindResult(path), item) ? ScanEngine.ExtractThumbnailJpeg(path, position, 0, 0, token) : null,
-		ctx.RequestAborted);
+		ctx.RequestAborted, path);
 	if (!ReferenceEquals(scan.FindResult(path), item)) { ctx.Response.StatusCode = 404; return; }
 	if (jpeg is not { Length: > 0 }) { ctx.Response.StatusCode = 204; return; }
 

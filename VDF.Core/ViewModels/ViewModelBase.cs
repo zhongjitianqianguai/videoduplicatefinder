@@ -29,5 +29,8 @@ namespace VDF.Core.ViewModels {
 
 		protected void OnPropertyChanged(PropertyChangedEventArgs e) => PropertyChanged?.Invoke(this, e);
 
+		// A shallow copy must not notify or retain observers of the source row.
+		protected void DetachClonedObservers() => PropertyChanged = null!;
+
 	}
 }

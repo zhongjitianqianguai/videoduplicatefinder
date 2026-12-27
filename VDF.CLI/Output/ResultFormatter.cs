@@ -23,6 +23,61 @@ namespace VDF.CLI.Output {
 	public enum OutputFormat { Text, Json, Csv }
 
 	public static class ResultFormatter {
+		internal static void WriteGroups(PackageRows package, OutputFormat format, FileInfo? output, CancellationToken token) {
+			if (output == null) {
+				Write(Console.Out);
+				return;
+			}
+			string tempPath = Path.Combine(output.DirectoryName!, Path.GetRandomFileName());
+			using var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+			try {
+				using (var writer = new StreamWriter(stream, new UTF8Encoding(false), 128 * 1024))
+					Write(writer);
+				token.ThrowIfCancellationRequested();
+				File.Move(tempPath, output.FullName, overwrite: true);
+			}
+			catch {
+				stream.Dispose();
+				try { File.Delete(tempPath); } catch (IOException) { }
+				throw;
+			}
+
+			void Write(TextWriter writer) {
+				int groupNum = 0;
+				if (format == OutputFormat.Json) writer.Write('[');
+				else if (format == OutputFormat.Csv) writer.WriteLine(CsvHeader);
+				else {
+					writer.WriteLine($"Found {package.GroupCount} duplicate group(s), {package.Count} total file(s).");
+					writer.WriteLine();
+				}
+				var ids = format == OutputFormat.Json ? package.GroupIds : package.GroupIds.Order();
+				foreach (var id in ids) {
+					token.ThrowIfCancellationRequested();
+					var rows = package.Group(id).Select(row => row.ItemInfo!).OrderByDescending(item => item.Similarity).ToList();
+					groupNum++;
+					if (format == OutputFormat.Json) {
+						if (groupNum > 1) writer.Write(',');
+						writer.WriteLine();
+						var group = new DuplicateGroup { GroupId = id, Items = rows };
+						string text = JsonSerializer.Serialize(group, CliJsonContext.Default.DuplicateGroup);
+						writer.Write("  ");
+						writer.Write(text.Replace("\n", "\n  "));
+					}
+					else if (format == OutputFormat.Csv)
+						foreach (var row in rows) writer.WriteLine(CsvLine(row));
+					else {
+						var sb = new StringBuilder();
+						AppendGroup(sb, groupNum, rows);
+						writer.Write(sb);
+					}
+				}
+				if (format == OutputFormat.Json) {
+					if (groupNum > 0) writer.WriteLine();
+					writer.Write(']');
+				}
+			}
+		}
+
 		public static string Format(IEnumerable<DuplicateItem> duplicates, OutputFormat format) =>
 			format switch {
 				OutputFormat.Json => FormatJson(duplicates),
@@ -41,29 +96,31 @@ namespace VDF.CLI.Output {
 			return JsonSerializer.Serialize(groups, CliJsonContext.Default.ListDuplicateGroup);
 		}
 
+		const string CsvHeader = "GroupId,Similarity,Path,Size,Duration,FrameSize,Format,Fps,BitRateKbs,AudioFormat,DateCreated,IsImage,Flags,PartialClipOffset";
+
 		static string FormatCsv(IEnumerable<DuplicateItem> duplicates) {
 			var sb = new StringBuilder();
-			sb.AppendLine("GroupId,Similarity,Path,Size,Duration,FrameSize,Format,Fps,BitRateKbs,AudioFormat,DateCreated,IsImage,Flags,PartialClipOffset");
-			foreach (var d in duplicates.OrderBy(d => d.GroupId).ThenByDescending(d => d.Similarity)) {
-				sb.AppendLine(string.Join(",",
-					d.GroupId,
-					d.Similarity.ToString("F1"),
-					CsvEscape(d.Path),
-					d.SizeLong,
-					d.Duration.TotalSeconds.ToString("F3"),
-					CsvEscape(d.FrameSize ?? string.Empty),
-					CsvEscape(d.Format ?? string.Empty),
-					d.Fps.ToString("F2"),
-					d.BitRateKbs,
-					CsvEscape(d.AudioFormat ?? string.Empty),
-					d.DateCreated.ToString("O"),
-					d.IsImage,
-					d.Flags,
-					d.PartialClipOffset.TotalSeconds.ToString("F0")
-				));
-			}
+			sb.AppendLine(CsvHeader);
+			foreach (var d in duplicates.OrderBy(d => d.GroupId).ThenByDescending(d => d.Similarity))
+				sb.AppendLine(CsvLine(d));
 			return sb.ToString();
 		}
+
+		static string CsvLine(DuplicateItem d) => string.Join(",",
+				d.GroupId,
+				d.Similarity.ToString("F1"),
+				CsvEscape(d.Path),
+				d.SizeLong,
+				d.Duration.TotalSeconds.ToString("F3"),
+				CsvEscape(d.FrameSize ?? string.Empty),
+				CsvEscape(d.Format ?? string.Empty),
+				d.Fps.ToString("F2"),
+				d.BitRateKbs,
+				CsvEscape(d.AudioFormat ?? string.Empty),
+				d.DateCreated.ToString("O"),
+				d.IsImage,
+				d.Flags,
+				d.PartialClipOffset.TotalSeconds.ToString("F0"));
 
 		static string FormatText(IEnumerable<DuplicateItem> duplicates) {
 			var sb = new StringBuilder();
@@ -76,23 +133,26 @@ namespace VDF.CLI.Output {
 			sb.AppendLine();
 
 			int groupNum = 1;
-			foreach (var group in groups) {
-				sb.AppendLine($"Group {groupNum++} ({group.Count()} files):");
-				foreach (var item in group.OrderByDescending(d => d.Similarity)) {
-					string best = item.IsBestBitRateKbs || item.IsBestFrameSize ? " [best]" : string.Empty;
-					string partial = item.PartialClipOffsetDisplay.Length > 0 ? $" [partial clip {item.PartialClipOffsetDisplay}]" : string.Empty;
-					sb.AppendLine($"  {item.Similarity,6:F1}%  {item.Path}{best}{partial}");
-					if (!item.IsImage) {
-						string details = $"         {item.FrameSize ?? "?"}, {item.Format ?? "?"}, {item.Fps:F2} fps, {item.BitRateKbs} kbps, {item.Duration:hh\\:mm\\:ss}";
-						sb.AppendLine(details);
-					}
-					else {
-						sb.AppendLine($"         {item.FrameSize ?? "?"}, {item.Format ?? "?"}");
-					}
-				}
-				sb.AppendLine();
-			}
+			foreach (var group in groups)
+				AppendGroup(sb, groupNum++, group.OrderByDescending(d => d.Similarity).ToList());
 			return sb.ToString();
+		}
+
+		static void AppendGroup(StringBuilder sb, int groupNum, List<DuplicateItem> group) {
+			sb.AppendLine($"Group {groupNum} ({group.Count} files):");
+			foreach (var item in group) {
+				string best = item.IsBestBitRateKbs || item.IsBestFrameSize ? " [best]" : string.Empty;
+				string partial = item.PartialClipOffsetDisplay.Length > 0 ? $" [partial clip {item.PartialClipOffsetDisplay}]" : string.Empty;
+				sb.AppendLine($"  {item.Similarity,6:F1}%  {item.Path}{best}{partial}");
+				if (!item.IsImage) {
+					string details = $"         {item.FrameSize ?? "?"}, {item.Format ?? "?"}, {item.Fps:F2} fps, {item.BitRateKbs} kbps, {item.Duration:hh\\:mm\\:ss}";
+					sb.AppendLine(details);
+				}
+				else {
+					sb.AppendLine($"         {item.FrameSize ?? "?"}, {item.Format ?? "?"}");
+				}
+			}
+			sb.AppendLine();
 		}
 
 		static string CsvEscape(string value) {

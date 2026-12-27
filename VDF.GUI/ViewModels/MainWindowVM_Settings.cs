@@ -234,11 +234,9 @@ namespace VDF.GUI.ViewModels {
 				DefaultExtension = ".txt",
 			});
 			if (string.IsNullOrEmpty(result)) return;
-			var sb = new StringBuilder();
-			foreach (var l in LogItems)
-				sb.AppendLine(l);
 			try {
-				File.WriteAllText(result, sb.ToString());
+				using var writer = new StreamWriter(result);
+				foreach (string line in LogItems) writer.WriteLine(line);
 			}
 			catch (Exception e) {
 				Logger.Instance.Info(e.Message);

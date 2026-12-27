@@ -486,13 +486,27 @@ namespace VDF.GUI.Data {
 
 		// Group and member order must match materialization, regardless of grid sorting.
 		// Keep just one group of deserialized rows alive for selection and preview.
-		internal IEnumerable<List<DuplicateItemVM>> ReadSelectionGroups(CancellationToken token) {
+		internal IEnumerable<List<DuplicateItemVM>> ReadSelectionGroups(CancellationToken token, IReadOnlyDictionary<long, bool>? onlyChecked = null) {
 			using var cancellation = token.Register(InterruptQuery);
+			string candidate = "1";
+			if (onlyChecked != null) {
+				ExecuteQuerySql("CREATE TEMP TABLE IF NOT EXISTS checked_candidates(gid BLOB PRIMARY KEY) WITHOUT ROWID; DELETE FROM checked_candidates;");
+				using var add = Connection.CreateCommand();
+				add.CommandText = "INSERT OR IGNORE INTO checked_candidates SELECT group_id FROM rows WHERE id=$id";
+				var key = add.Parameters.Add("$id", SqliteType.Integer);
+				foreach (var (id, value) in onlyChecked) {
+					token.ThrowIfCancellationRequested();
+					if (!value) continue;
+					key.Value = id;
+					add.ExecuteNonQuery();
+				}
+				candidate = "(g.checked_count>0 OR g.group_id IN (SELECT gid FROM checked_candidates))";
+			}
 			using var command = Connection.CreateCommand();
 			command.CommandText = $"""
 				SELECT r.id, r.payload, r.source_offset, r.source_length, r.source_crc, r.group_id
 				FROM group_stats g CROSS JOIN rows r
-				WHERE r.group_id = g.group_id AND ({LocalRetentionTest})
+				WHERE {candidate} AND r.group_id = g.group_id AND ({LocalRetentionTest})
 				ORDER BY g.first_row, r.id
 				""";
 			using var reader = command.ExecuteReader();

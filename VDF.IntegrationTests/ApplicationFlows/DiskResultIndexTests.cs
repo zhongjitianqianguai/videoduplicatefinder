@@ -28,6 +28,152 @@ namespace VDF.IntegrationTests.ApplicationFlows;
 public sealed class DiskResultIndexTests : IDisposable {
 	readonly string directory = Path.Combine(Path.GetTempPath(), $"vdf-index-test-{Guid.NewGuid():N}");
 
+	[Fact]
+	public void IndexedCopyPreservesOverlapsAndDestinationOrderAcrossBatches() {
+		Directory.CreateDirectory(directory);
+		string target = Path.Combine(directory, "copied"), package = Path.Combine(directory, "copy.zip");
+		string fork = Path.Combine(directory, "edit-copy.sqlite");
+		var rows = new List<DuplicateItemVM>();
+		for (int i = 0; i < 129; i++) {
+			string source = Path.Combine(directory, $"source{i}.jpg");
+			File.WriteAllText(source, $"image-{i}");
+			var gid = Guid.NewGuid();
+			rows.Add(Row(source, gid, 10, true, true));
+			rows.Add(Row(Path.Combine(directory, "source0.jpg"), gid, 10, true, true));
+		}
+		WritePackage(package, rows.ToArray());
+		using var original = DiskResultIndex.OpenOrBuild(package, package + ".db", "ops", (group, _) => group, default);
+		original.ForkForEditing(fork);
+		var ids = original.ReadAll(default).Select(pair => pair.Id).ToList();
+		Assert.Equal(258, ids.Count);
+		var progress = new List<int>();
+		var copies = MainWindowVM.CopyIndexedRows(() => original, ids, target, (done, _) => progress.Add(done), errors => Assert.Equal(0, errors));
+		original.EditPrivateIndex(fork, null, copies, null, null, default);
+		Assert.Equal(new[] { 256, 258 }, progress);
+		using var updated = DiskResultIndex.OpenExistingForWorker(package, fork, "ops", readOnly: false);
+		var saved = updated.ReadAll(default).Select(pair => pair.Item.ItemInfo.Path).ToArray();
+		Assert.Equal(258, saved.Distinct().Count());
+		Assert.All(saved, path => Assert.True(File.Exists(path)));
+		Assert.Equal("image-128", File.ReadAllText(saved[^2]));
+		Assert.Equal("image-0", File.ReadAllText(saved[^1]));
+		Assert.Equal("source0_128.jpg", Path.GetFileName(saved[^1]));
+		Assert.All(original.ReadAll(default), pair => Assert.Equal(directory, Path.GetDirectoryName(pair.Item.ItemInfo.Path)));
+	}
+
+	[Fact]
+	public void CheckedOperationsPreserveEditsFiltersFailuresAndOverlappingKeepers() {
+		Directory.CreateDirectory(directory);
+		string package = Path.Combine(directory, "ops.zip");
+		var a = Guid.NewGuid();
+		var b = Guid.NewGuid();
+		var c = Guid.NewGuid();
+		WritePackage(package, Row("same", a, 20, true, true), Row("retained", a, 15, true, false),
+			Row("same", b, 20, true, false), Row("failed", b, 30, true, false),
+			Row("other", c, 20, true, false), Row("offscreen", c, 20, true, false));
+		using var index = DiskResultIndex.OpenOrBuild(package, package + ".db", "ops", (rows, _) => rows, default);
+		var rows = index.ReadSelectionGroups(default).SelectMany(group => group).ToArray();
+		var second = rows.Single(row => row.ItemInfo.GroupId == b && row.ItemInfo.Path == "same");
+		var checks = new Dictionary<long,bool> { [second.IndexedResultId] = true };
+		var query = new DiskResultQuery("failed", FileTypeFilter.All, null, null, false, DiskResultSort.Original, false);
+		var groups = MainWindowVM.SelectionGroups(index, query, new Dictionary<long,DiskResultRowEdit>(), checks, default, true);
+		Assert.Equal(2, groups.Count());
+		Assert.Equal(second.IndexedResultId, Assert.Single(MainWindowVM.CheckedOperationRows(groups, true)).IndexedResultId);
+		Assert.Equal(2, MainWindowVM.CheckedOperationRows(groups, false).Count);
+		Assert.Equal("retained", Assert.Single(index.ReadKeepers([a], new() { "same" }, default)).ItemInfo.Path);
+		var removed = index.DeletionIds(new() { "same" }, new() { "failed" }, false, default);
+		Assert.Equal(3, removed.Count);
+		Assert.DoesNotContain(rows.Single(row => row.ItemInfo.Path == "failed").IndexedResultId, removed);
+		var csv = package + ".csv";
+		MainWindowVM.WriteScanResultsCsv(csv, groups.SelectMany(group => group));
+		Assert.Equal(5, File.ReadLines(csv).Count());
+		Assert.Equal(2, File.ReadLines(csv).Count(line => line.EndsWith(",True")));
+	}
+
+	[Fact]
+	public void PrivateEditsKeepOriginalArchiveAndCacheIntactAndRefreshTotals() {
+		Directory.CreateDirectory(directory);
+		string package = Path.Combine(directory, "edit.zip"), cache = package + ".db", fork = Path.Combine(directory, "edit-1.sqlite");
+		var a = Guid.NewGuid();
+		var b = Guid.NewGuid();
+		WritePackage(package, Row("old", a, 20, true, true), Row("other", a, 15, true, false),
+			Row("old", b, 20, true, false), Row("peer", b, 30, true, false));
+		using var original = DiskResultIndex.OpenOrBuild(package, cache, "ops", (rows, _) => rows, default);
+		original.ForkForEditing(fork);
+		original.EditPrivateIndex(fork, new Dictionary<string,string> { ["old"] = "new" }, null, null, null, default);
+		using var changed = DiskResultIndex.OpenExistingForWorker(package, fork, "ops", readOnly: false);
+		Assert.Equal(2, changed.ReadAll(default).Count(pair => pair.Item.ItemInfo.Path == "new"));
+		Assert.Equal(2, original.ReadAll(default).Count(pair => pair.Item.ItemInfo.Path == "old"));
+		var group = changed.ReadSelectionGroups(default).Single(rows => rows[0].ItemInfo.GroupId == a);
+		Assert.Throws<InvalidOperationException>(() => changed.EditPrivateIndex(fork, null, null, a, group, default));
+		var next = Guid.NewGuid();
+		foreach (var row in group) row.ItemInfo.GroupId = next;
+		long id = group[1].IndexedResultId;
+		group[1].IndexedResultId = -1;
+		Assert.Throws<IOException>(() => changed.EditPrivateIndex(fork, null, null, a, group, default));
+		group[1].IndexedResultId = id;
+		changed.EditPrivateIndex(fork, null, null, a, group, default);
+		using var regrouped = DiskResultIndex.OpenExistingForWorker(package, fork, "ops", readOnly: false);
+		Assert.Equal(2, regrouped.ReadAll(default).Count(pair => pair.Item.ItemInfo.GroupId == next));
+		Assert.Equal(original.Totals, regrouped.Totals);
+		regrouped.EditPrivateIndex(fork, null, null, next, [], default);
+		using var reduced = DiskResultIndex.OpenExistingForWorker(package, fork, "ops", readOnly: false);
+		Assert.Equal(2, reduced.Totals.Rows);
+		Assert.Equal(0, reduced.Totals.CheckedRows);
+		Assert.Equal(4, original.ReadAll(default).Count());
+	}
+
+	[Fact]
+	public void CompressedUndoPreservesRepeatedIdsOrderRebaseAndPruning() {
+		var changes = Enumerable.Range(1, 5000).Select(i =>
+			new MainWindowVM.SelectionChange(null, i % 211, (long)i << 33, i % 3 == 0, i % 7 == 0)).ToList();
+		var saved = new MainWindowVM.UndoStep(changes);
+		Assert.Equal(changes, saved.Read());
+		saved.Rebase(new Dictionary<long,bool> { [42] = true });
+		Assert.False(saved.Prune(new HashSet<long> { 7 }));
+		Assert.Equal(changes.Where(c => c.Id != 7).Select(c => c.Id == 42 ? c with { OriginalChecked = true } : c), saved.Read());
+	}
+
+	[Fact]
+	public void LogPagingSupportsRandomAccessClearAndCompleteEnumeration() {
+		using var log = new SessionLog();
+		for (int i = 0; i < 5200; i++) log.Add($"测试 {i}\nextra");
+		Assert.Equal("测试 4022\nextra", log[4022]);
+		Assert.Equal("测试 0\nextra", log[0]);
+		Assert.Equal(Enumerable.Range(0,5200).Select(i => $"测试 {i}\nextra"), log.Cast<string>());
+		log.Clear();
+		log.Add("after");
+		Assert.Equal("after", Assert.Single(log.Cast<string>()));
+	}
+
+	[Fact]
+	public void IndexedCustomRulesMatchListForOverlappingInterleavedGroups() {
+		var random = new Random(208);
+		var gids = Enumerable.Range(0, 24).Select(_ => Guid.NewGuid()).ToArray();
+		var rows = Enumerable.Range(1, 288).Select(i => {
+			var row = Row($"file{random.Next(40)}", gids[i % 24], random.Next(3), true, random.Next(6) == 0);
+			row.IndexedResultId = i;
+			row.IsVisibleInFilter = random.Next(5) != 0;
+			row.ItemInfo.DateCreated = new DateTime(2001,1,1).AddDays(random.Next(5));
+			return row;
+		}).ToList();
+		var original = rows.Select(row => row.Checked).ToArray();
+		foreach (var rule in new[] { 0,1,2,3 })
+		foreach (var date in new[] { 0,1,2 })
+		foreach (bool scope in new[] { false,true })
+		foreach (bool skip in new[] { false,true }) {
+			for (int i = 0; i < rows.Count; i++) rows[i].Checked = original[i];
+			var data = new CustomSelectionData { IdenticalSelection = rule, DateTimeSelection = date, IgnoreGroupsWithCheckedItems = skip };
+			var selected = scope ? rows.Where((r,i) => i%5 != 0).Reverse().ToList() : rows;
+			var changes = MainWindowVM.PlanCustomChecks(rows.GroupBy(row => row.ItemInfo.GroupId).Select(group => group.ToList()),
+				data, scope ? selected : []);
+			var actual = original.ToArray();
+			foreach (var change in changes) actual[change.Id-1] = !change.OldChecked;
+			MainWindowVM.ApplyCustomSelection(selected, data);
+			MainWindowVM.PreserveAutomaticKeepers(rows);
+			Assert.Equal(rows.Select(row => row.Checked), actual);
+		}
+	}
+
 	[Theory]
 	[InlineData(false)]
 	[InlineData(true)]

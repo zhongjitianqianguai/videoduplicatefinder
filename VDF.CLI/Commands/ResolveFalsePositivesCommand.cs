@@ -15,7 +15,6 @@
 //
 
 using System.CommandLine;
-using System.IO.Compression;
 using System.Text.Json;
 using VDF.CLI.Output;
 using VDF.Core.Utils;
@@ -82,58 +81,30 @@ namespace VDF.CLI.Commands {
 					return 1;
 				}
 
-				ScanResultsPackage package;
+				var removed = new Dictionary<Guid, HashSet<string>>();
+				int removedCount = 0, retainedCount = 0;
 				try {
-					package = await ScanResultsPackageReader.ReadAsync(input, ct);
-				}
-				catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) {
-					Console.Error.WriteLine($"Error reading scan-results package: {ex.Message}");
-					return 1;
-				}
-
-				var packageGroups = package.Items.Select(item => item.GroupId).ToHashSet();
-				var missingGroups = groupIds.Where(id => !packageGroups.Contains(id)).ToList();
-				if (missingGroups.Count > 0) {
-					Console.Error.WriteLine($"{missingGroups.Count:N0} requested group ID(s) were not found; no output was written.");
-					return 1;
-				}
-
-				var removedItems = package.ResultItems
-					.Where(item => item.ItemInfo != null && groupIds.Contains(item.ItemInfo.GroupId))
-					.ToList();
-				var retainedItems = package.ResultItems
-					.Where(item => item.ItemInfo == null || !groupIds.Contains(item.ItemInfo.GroupId))
-					.ToList();
-				var envelope = new GuiScanResultsEnvelope {
-					Version = Math.Max(1, package.Version),
-					Items = retainedItems
-				};
-
-				string outputDirectory = output.DirectoryName ?? Directory.GetCurrentDirectory();
-				Directory.CreateDirectory(outputDirectory);
-				string tempPath = Path.Combine(outputDirectory, $".{output.Name}.{Guid.NewGuid():N}.tmp");
-				try {
-					using var sourceZip = ZipFile.OpenRead(input.FullName);
-					await using (var outputStream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true)) {
-						using var destinationZip = new ZipArchive(outputStream, ZipArchiveMode.Create, leaveOpen: true);
-
-						var scanEntry = destinationZip.CreateEntry("scan.json", CompressionLevel.NoCompression);
-						await using (var scanStream = scanEntry.Open())
-							await JsonSerializer.SerializeAsync(scanStream, envelope, GuiPackageJsonContext.Default.GuiScanResultsEnvelope, ct);
-
-						foreach (var sourceEntry in sourceZip.Entries.Where(entry => entry.FullName != "scan.json")) {
-							ct.ThrowIfCancellationRequested();
-							var destinationEntry = destinationZip.CreateEntry(sourceEntry.FullName, CompressionLevel.NoCompression);
-							await using var sourceStream = sourceEntry.Open();
-							await using var destinationStream = destinationEntry.Open();
-							await sourceStream.CopyToAsync(destinationStream, ct);
+					using var package = new PackageRows(input, ct);
+					foreach (var row in package.ReadRows()) {
+						if (row.ItemInfo is not { } item || !groupIds.Contains(item.GroupId)) {
+							retainedCount++;
+							continue;
 						}
+						if (!removed.TryGetValue(item.GroupId, out var paths))
+							removed.Add(item.GroupId, paths = new(PathComparer.ForCurrentPlatform));
+						paths.Add(item.Path);
+						removedCount++;
 					}
-					File.Move(tempPath, output.FullName, false);
+					int missing = groupIds.Count(id => !removed.ContainsKey(id));
+					if (missing > 0) {
+						Console.Error.WriteLine($"{missing:N0} requested group ID(s) were not found; no output was written.");
+						return 1;
+					}
+					await ScanResultsPackageReader.WriteUpdatedItemsAsync(input, output, package.Version,
+						package.ReadRows().Where(row => row.ItemInfo == null || !groupIds.Contains(row.ItemInfo.GroupId)), ct, expectedGeneration: package.Generation);
 				}
 				catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) {
-					try { File.Delete(tempPath); } catch { }
-					Console.Error.WriteLine($"Error writing filtered package: {ex.Message}");
+					Console.Error.WriteLine($"Error processing filtered package: {ex.Message}");
 					return 1;
 				}
 
@@ -143,8 +114,7 @@ namespace VDF.CLI.Commands {
 					Directory.CreateDirectory(blacklistDb.FullName);
 					string blacklistPath = Path.Combine(blacklistDb.FullName, "BlacklistedGroups.json");
 					var blacklist = BlacklistStore.Load(blacklistPath, message => Console.Error.WriteLine($"Warning: {message}"));
-					foreach (var group in removedItems.GroupBy(item => item.ItemInfo!.GroupId)) {
-						var paths = group.Select(item => item.ItemInfo!.Path).ToHashSet(PathComparer.ForCurrentPlatform);
+					foreach (var paths in removed.Values) {
 						if (blacklist.Any(existing => existing.SetEquals(paths)))
 							continue;
 						blacklist.Add(paths);
@@ -155,8 +125,8 @@ namespace VDF.CLI.Commands {
 				}
 
 				Console.Error.WriteLine($"Filtered package written: {output.FullName}");
-				Console.Error.WriteLine($"Removed {groupIds.Count:N0} confirmed false-positive group(s), {removedItems.Count:N0} item(s).");
-				Console.Error.WriteLine($"Retained {retainedItems.Count:N0} item(s); thumbnail pack preserved.");
+				Console.Error.WriteLine($"Removed {groupIds.Count:N0} confirmed false-positive group(s), {removedCount:N0} item(s).");
+				Console.Error.WriteLine($"Retained {retainedCount:N0} item(s); thumbnail pack preserved.");
 				return 0;
 			});
 

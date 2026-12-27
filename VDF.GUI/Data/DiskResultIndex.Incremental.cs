@@ -85,11 +85,18 @@ namespace VDF.GUI.Data {
 				}
 				return;
 			}
+			foreach (string spelling in ReadDistinctDeltaPaths(token))
+				if (paths.TryGetValue(spelling, out int pid)) Add(spelling, pid);
+		}
+
+		internal IEnumerable<string> ReadDistinctDeltaPaths(CancellationToken token) {
 			string? after = null;
 			while (true) {
 				var batch = ReadPathBatch(after, token);
-				foreach (string spelling in batch)
-					if (paths.TryGetValue(spelling, out int pid)) Add(spelling, pid);
+				foreach (string spelling in batch) {
+					token.ThrowIfCancellationRequested();
+					yield return spelling;
+				}
 				if (batch.Length < 256) break;
 				after = batch[^1];
 			}

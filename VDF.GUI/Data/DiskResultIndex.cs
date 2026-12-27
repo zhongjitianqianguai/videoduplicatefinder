@@ -123,7 +123,8 @@ namespace VDF.GUI.Data {
 			try {
 				using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
 				var entry = archive.GetEntry("scan.json") ?? throw new InvalidDataException("Missing scan.json.");
-				var identity = ReadSourceIdentity(fullPath, source, entry);
+				using var snapshot = ResultDeltaLog.Open(fullPath);
+				var identity = ReadSourceIdentity(fullPath, source, entry) with { Generation = snapshot.Generation };
 				string actualPath = Path.GetFullPath(indexPath);
 				var connection = FindMatchingCache(ref actualPath, policyKey, identity, readOnly)
 					?? throw new InvalidDataException("The result index is missing or does not match the package and import policy.");
@@ -193,10 +194,11 @@ namespace VDF.GUI.Data {
 				using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
 				var scanEntry = archive.GetEntry("scan.json")
 					?? throw new InvalidDataException("The result package does not contain scan.json.");
-				var identity = ReadSourceIdentity(packageFullPath, source, scanEntry);
+				using var snapshot = ResultDeltaLog.Open(packageFullPath);
+				var identity = ReadSourceIdentity(packageFullPath, source, scanEntry) with { Generation = snapshot.Generation };
 				long dataOffset = identity.EntryDataOffset;
 				int projectedRootKind = 0;
-				bool resumableProjectedSource = projectedGroups && dataOffset >= 0 &&
+				bool resumableProjectedSource = snapshot.Generation == 0 && projectedGroups && dataOffset >= 0 &&
 					TryGetProjectedRootKind(source, identity, out projectedRootKind);
 
 				string actualPath = indexFullPath;
@@ -258,8 +260,8 @@ namespace VDF.GUI.Data {
 						normalizeGroup,
 						token,
 						progress,
-						projectedGroups && dataOffset >= 0,
-						projectedStagePath);
+						projectedGroups && dataOffset >= 0 && snapshot.Generation == 0,
+						projectedStagePath, archive, snapshot);
 					DeleteOwnedBuildFiles(ownedTempPath + StagingSuffix);
 					token.ThrowIfCancellationRequested();
 					actualPath = indexFullPath;
@@ -326,7 +328,7 @@ namespace VDF.GUI.Data {
 					reader.GetInt32(8) == 1;
 				bool oneRowOnly = !reader.Read();
 				reader.Close();
-				if (!matches || !oneRowOnly) {
+				if (!matches || !oneRowOnly || ReadDeltaBase(connection).Generation != identity.Generation) {
 					connection.Dispose();
 					return null;
 				}
@@ -384,7 +386,7 @@ namespace VDF.GUI.Data {
 			CancellationToken token,
 			Action<long>? progress,
 			bool projectedGroups,
-			string? persistentProjectionStagePath) {
+			string? persistentProjectionStagePath, ZipArchive archive, ResultDeltaLog snapshot) {
 			using var connection = OpenConnection(databasePath, create: true);
 			using var pressure = new IndexBuildPressure(databasePath);
 			using var budget = new IndexIoBudget(token, pressure);
@@ -423,7 +425,6 @@ namespace VDF.GUI.Data {
 			bool anyMarkedVariantPath = false;
 			long sourceRows = 0;
 			if (persistentProjectionStagePath == null) {
-			using (var stream = scanEntry.Open())
 			using (var stageInsert = connection.CreateCommand()) {
 				stageInsert.Transaction = transaction;
 				stageInsert.CommandText =
@@ -446,7 +447,7 @@ namespace VDF.GUI.Data {
 				var stagePayload = stageInsert.Parameters.Add("$payload", SqliteType.Blob);
 				stageInsert.Prepare();
 
-				foreach (ScanResultRow sourceRow in ScanResultRowReader.ReadRowsWithOffsets(stream, token)) {
+				foreach (ScanResultRow sourceRow in ResultDeltaReplay.ReadRows(archive, snapshot, token)) {
 					token.ThrowIfCancellationRequested();
 					byte[] json = sourceRow.Payload;
 					sourceRows++;
@@ -472,7 +473,7 @@ namespace VDF.GUI.Data {
 					stageDurationParameter.Value = info.Duration.Ticks;
 					stageResolutionParameter.Value = info.FrameSizeInt;
 					stageCreatedParameter.Value = info.DateCreated.Ticks;
-					bool hasSourceReference = identity.EntryDataOffset >= 0;
+					bool hasSourceReference = identity.EntryDataOffset >= 0 && sourceRow.Offset >= 0;
 					if (hasSourceReference && (sourceRow.Offset < 0 || sourceRow.Offset > identity.EntryLength - json.Length))
 						throw new InvalidDataException("A scan result row is outside the STORED scan.json entry.");
 					sourceOffsetParameter.Value = hasSourceReference
@@ -545,6 +546,23 @@ namespace VDF.GUI.Data {
 			var payloadParameter = rowInsert.Parameters.Add("$payload", SqliteType.Blob);
 			rowInsert.Prepare();
 
+			// Track only the groups changed by import policy. Their unfiltered
+			// originals must not reappear when rebuilding from the immutable ZIP.
+			Execute(connection, transaction, "CREATE TABLE delta_projection(source BLOB PRIMARY KEY) WITHOUT ROWID");
+			Execute(connection, transaction, "CREATE TABLE delta_origin(gid BLOB PRIMARY KEY, original BLOB NOT NULL)");
+			using var rememberOrigin = connection.CreateCommand();
+			rememberOrigin.Transaction = transaction;
+			rememberOrigin.CommandText = "INSERT OR IGNORE INTO delta_origin VALUES($gid,$original)";
+			var projectedId = rememberOrigin.Parameters.Add("$gid", SqliteType.Blob);
+			var rawId = rememberOrigin.Parameters.Add("$original", SqliteType.Blob);
+			using var mark = connection.CreateCommand();
+			mark.Transaction = transaction;
+			mark.CommandText = "INSERT OR IGNORE INTO delta_projection VALUES($group)";
+			var markedGroup = mark.Parameters.Add("$group", SqliteType.Blob);
+			void Mark(Guid group) {
+				markedGroup.Value = group.ToByteArray();
+				mark.ExecuteNonQuery();
+			}
 			long sourceReferenceCount = 0;
 			int processedGroups = 0;
 			using var rowsReader = groupRowsCommand.ExecuteReader();
@@ -567,9 +585,20 @@ namespace VDF.GUI.Data {
 					originalItems.Add(item);
 					originals.Add(stageRow.Id, (stageRow, item));
 				} while ((hasRow = rowsReader.Read()) && rowsReader.GetInt64(14) == firstRow);
+				var originalGroup = new Guid(originals.First().Value.Row.SourceGroupId);
 				var normalizedItems = normalizeGroup(originalItems, anyMarkedVariantPath)
 					?? throw new InvalidDataException("The result-group normalizer returned null.");
 
+				if (originals.Count != normalizedItems.Count || normalizedItems.Any(row => row?.ItemInfo?.GroupId != originalGroup)) {
+					Mark(originalGroup);
+					foreach (var normalized in normalizedItems) {
+						if (normalized?.ItemInfo is not { } member || member.GroupId == originalGroup) continue;
+						Mark(member.GroupId);
+						projectedId.Value = member.GroupId.ToByteArray();
+						rawId.Value = originalGroup.ToByteArray();
+						rememberOrigin.ExecuteNonQuery();
+					}
+				}
 				for (int i = 0; i < normalizedItems.Count; i++) {
 					token.ThrowIfCancellationRequested();
 					var item = normalizedItems[i];
@@ -632,6 +661,12 @@ namespace VDF.GUI.Data {
 				metadataInsert.Parameters.AddWithValue("$data_offset", identity.EntryDataOffset);
 				metadataInsert.Parameters.AddWithValue("$source_refs", sourceReferenceCount);
 				metadataInsert.ExecuteNonQuery();
+				if (identity.Generation != 0) {
+					Execute(connection, transaction, "ALTER TABLE store_meta ADD COLUMN delta_generation INTEGER NOT NULL DEFAULT 0");
+					metadataInsert.CommandText = "UPDATE store_meta SET delta_generation=$generation";
+					metadataInsert.Parameters.AddWithValue("$generation", identity.Generation);
+					metadataInsert.ExecuteNonQuery();
+				}
 			}
 
 			token.ThrowIfCancellationRequested();
@@ -773,16 +808,31 @@ namespace VDF.GUI.Data {
 			return Convert.ToInt64(command.ExecuteScalar()) != 0;
 		}
 
-		byte[] ReadPayload(SqliteDataReader reader, int payloadColumn, int offsetColumn, int lengthColumn, int crcColumn) {
-			if (!reader.IsDBNull(payloadColumn)) return reader.GetFieldValue<byte[]>(payloadColumn);
+		byte[] ReadPayload(SqliteDataReader reader, int payloadColumn, int offsetColumn, int lengthColumn, int crcColumn) =>
+			ReadPayload(reader, payloadColumn, offsetColumn, lengthColumn, crcColumn, null, out _);
+
+		byte[] ReadPayload(SqliteDataReader reader, int payloadColumn, int offsetColumn, int lengthColumn, int crcColumn,
+			byte[]? buffer, out int size) {
+			size = 0;
+			if (!reader.IsDBNull(payloadColumn)) {
+				byte[] embedded = reader.GetFieldValue<byte[]>(payloadColumn);
+				size = embedded.Length;
+				return embedded;
+			}
 			if (sourcePayloadReader is null || reader.IsDBNull(offsetColumn) || reader.IsDBNull(lengthColumn) || reader.IsDBNull(crcColumn))
 				throw new InvalidDataException("An indexed result row has no readable payload.");
 
 			long length = reader.GetInt64(lengthColumn);
 			if (length <= 0 || length > Array.MaxLength)
 				throw new InvalidDataException("An indexed result row has an invalid source payload length.");
-			byte[] payload = sourcePayloadReader.Read(reader.GetInt64(offsetColumn), checked((int)length));
-			if (Crc32.HashToUInt32(payload) != unchecked((uint)reader.GetInt64(crcColumn)))
+			size = checked((int)length);
+			byte[] payload;
+			if (buffer != null && size <= buffer.Length) {
+				payload = buffer;
+				sourcePayloadReader.Read(reader.GetInt64(offsetColumn), payload.AsSpan(0, size));
+			}
+			else payload = sourcePayloadReader.Read(reader.GetInt64(offsetColumn), size);
+			if (Crc32.HashToUInt32(payload.AsSpan(0, size)) != unchecked((uint)reader.GetInt64(crcColumn)))
 				throw new InvalidDataException("An indexed result row failed its source payload CRC check.");
 			return payload;
 		}
@@ -947,6 +997,14 @@ namespace VDF.GUI.Data {
 					if (sourceReferenceCount < 0)
 						throw new InvalidDataException("The result index source-reference count is inconsistent.");
 
+					// An explicit full save incorporates all current rows and patches.
+					Execute(Connection, transaction, "CREATE TABLE IF NOT EXISTS delta_projection(source BLOB PRIMARY KEY) WITHOUT ROWID; DELETE FROM delta_projection; DROP TABLE IF EXISTS delta_origin;");
+					using (var meta = Connection.CreateCommand()) {
+						meta.Transaction = transaction;
+						meta.CommandText = "SELECT count(*) FROM pragma_table_info('store_meta') WHERE name='delta_generation'";
+						if (Convert.ToInt32(meta.ExecuteScalar()) == 1)
+							Execute(Connection, transaction, "UPDATE store_meta SET delta_generation=0");
+					}
 					if (rebindReferences) {
 						if (retainedSourceReferenceCount - editedSourceReferenceCount != sourceReferenceCount)
 							throw new InvalidDataException("The saved result map does not cover every referenced index row.");
@@ -1086,6 +1144,9 @@ namespace VDF.GUI.Data {
 				using var old = OpenConnection(path, create: false);
 				ExecutePragma(old, "PRAGMA busy_timeout = 0;");
 				using var mode = old.CreateCommand();
+				// A busy generation can be kept intact. Do not spend the driver's
+				// default 30 seconds retrying this optional replacement probe.
+				mode.CommandTimeout = 1;
 				mode.CommandText = "PRAGMA journal_mode = DELETE;";
 				return string.Equals(mode.ExecuteScalar() as string, "delete", StringComparison.OrdinalIgnoreCase);
 			}
@@ -1137,7 +1198,7 @@ namespace VDF.GUI.Data {
 			uint EntryCrc,
 			long FileLength,
 			long FileMtimeTicks,
-			long EntryDataOffset);
+			long EntryDataOffset, long Generation = 0);
 
 		readonly record struct StageRow(
 			long Id,
@@ -1177,16 +1238,26 @@ namespace VDF.GUI.Data {
 			}
 
 			internal byte[] Read(long offset, int length) {
-				lock (gate) {
-					if (length <= 0 || offset < sourceEntryStart || offset > sourceEntryEnd - length)
-						throw new InvalidDataException("An indexed result row points outside scan.json.");
+				ValidateExtent(offset, length);
+				var payload = new byte[length];
+				Read(offset, payload);
+				return payload;
+			}
 
+			void ValidateExtent(long offset, int length) {
+				if (length <= 0 || offset < sourceEntryStart || offset > sourceEntryEnd - length)
+					throw new InvalidDataException("An indexed result row points outside scan.json.");
+			}
+
+			internal void Read(long offset, Span<byte> payload) {
+				int length = payload.Length;
+				ValidateExtent(offset, length);
+				lock (gate) {
 					bool continuous = previousEnd >= 0 && offset >= previousEnd && offset - previousEnd <= SequentialGapLimit;
 					// A pair of adjacent rows often ends a group. Only speculate after
 					// a sustained run and never prefetch more than the run has consumed.
 					int window = continuous ? sequentialBytes : 0;
 					sequentialBytes = (int)Math.Min(ReadAheadSize, (long)window + length);
-					var payload = new byte[length];
 					if (!CopyFromReadAhead(offset, payload)) {
 						if (window >= MinimumSequentialBytes && length <= window) {
 							FillReadAhead(offset, window);
@@ -1195,7 +1266,6 @@ namespace VDF.GUI.Data {
 						else ReadExactlyAt(offset, payload);
 					}
 					previousEnd = checked(offset + length);
-					return payload;
 				}
 			}
 

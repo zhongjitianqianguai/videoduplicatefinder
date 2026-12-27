@@ -27,9 +27,9 @@ namespace VDF.GUI.Data {
 			return EnumerateBytes(source, cancellationToken);
 		}
 
-		internal static IEnumerable<ScanResultRow> ReadRowsWithOffsets(Stream source, CancellationToken cancellationToken = default) {
+		internal static IEnumerable<ScanResultRow> ReadRowsWithOffsets(Stream source, CancellationToken cancellationToken = default, Action<int>? onVersion = null) {
 			ValidateSource(source);
-			return EnumerateRows(source, cancellationToken);
+			return EnumerateRows(source, cancellationToken, onVersion);
 		}
 
 		private static void ValidateSource(Stream source) {
@@ -42,8 +42,8 @@ namespace VDF.GUI.Data {
 				yield return row.Payload;
 		}
 
-		private static IEnumerable<ScanResultRow> EnumerateRows(Stream source, CancellationToken cancellationToken) {
-			var parser = new StreamingJsonParser(source, cancellationToken);
+		private static IEnumerable<ScanResultRow> EnumerateRows(Stream source, CancellationToken cancellationToken, Action<int>? onVersion = null) {
+			var parser = new StreamingJsonParser(source, cancellationToken, onVersion);
 			if (!parser.TryReadToken(false, out var root)) throw new JsonException("The scan result JSON is empty.");
 
 			if (root.Type == JsonTokenType.StartArray) {
@@ -102,8 +102,13 @@ namespace VDF.GUI.Data {
 			private bool _initialPrefixChecked;
 			private RowBuffer? _currentRow;
 			private long _currentRowOffset;
+			private ScanResultRow? _completeRow;
 
-			internal StreamingJsonParser(Stream source, CancellationToken cancellationToken) {
+			readonly Action<int>? onVersion;
+			bool readingVersion;
+
+			internal StreamingJsonParser(Stream source, CancellationToken cancellationToken, Action<int>? onVersion) {
+				this.onVersion = onVersion;
 				_source = source;
 				_cancellationToken = cancellationToken;
 				_initialState = new JsonReaderState(new JsonReaderOptions {
@@ -125,7 +130,29 @@ namespace VDF.GUI.Data {
 						var bytesConsumed = checked((int)reader.BytesConsumed);
 						var tokenStart = checked((int)reader.TokenStartIndex);
 						var tokenType = reader.TokenType;
+						// Most rows fit entirely in this buffer. TrySkip validates the
+						// full value without rebuilding a reader and appending bytes for
+						// every token. If split, the reader stays at the opening token.
+						if (captureNextArrayValue && IsContainerStart(tokenType) && reader.TrySkip()) {
+							bytesConsumed = checked((int)reader.BytesConsumed);
+							_completeRow = new ScanResultRow(checked(_bufferBaseOffset + _inputOffset + tokenStart),
+								input[tokenStart..bytesConsumed].ToArray());
+							_state = reader.CurrentState;
+							_inputOffset += bytesConsumed;
+							token = new ParsedToken(tokenType, false);
+							return true;
+						}
 						var isItemsProperty = tokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1 && IsItemsProperty(ref reader);
+						if (onVersion != null && reader.CurrentDepth == 1) {
+							if (readingVersion) {
+								if (tokenType != JsonTokenType.Number || !reader.TryGetInt32(out int version))
+									throw new JsonException("Invalid scan result format version.");
+								onVersion(version);
+								readingVersion = false;
+							}
+							else if (tokenType == JsonTokenType.PropertyName && !isItemsProperty)
+								readingVersion = string.Equals(reader.GetString(), "version", StringComparison.OrdinalIgnoreCase);
+						}
 						var nextState = reader.CurrentState;
 
 						if (_currentRow is not null) _currentRow.Append(input[..bytesConsumed]);
@@ -155,6 +182,10 @@ namespace VDF.GUI.Data {
 			}
 
 			internal ScanResultRow ReadCurrentRow(JsonTokenType firstTokenType) {
+				if (_completeRow is { } row) {
+					_completeRow = null;
+					return row;
+				}
 				if (_currentRow is null) throw new InvalidOperationException("No result row is being captured.");
 				if (IsContainerStart(firstTokenType)) {
 					var depth = 1;

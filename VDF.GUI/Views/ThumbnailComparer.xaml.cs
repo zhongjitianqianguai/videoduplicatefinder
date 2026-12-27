@@ -40,6 +40,9 @@ namespace VDF.GUI.Views {
 			this.Loaded += ThumbnailComparer_Loaded;
 			this.Opened += ThumbnailComparer_Opened;
 			this.Closing += ThumbnailComparer_Closing;
+			Closed += (_, _) => {
+				if (DataContext is ThumbnailComparerVM vm) vm.Dispose();
+			};
 
 			if (SettingsFile.Instance.UseMica &&
 				RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&

@@ -23,6 +23,7 @@ namespace VDF.GUI.Data {
 		const int MiB = 1024 * 1024;
 		const int SampleMilliseconds = 1000;
 		internal static Action<bool>? WorkerPauseChanged { get; set; }
+		internal Action<bool>? PauseChanged { get; init; }
 		internal long BytesPerSecond { get; private set; } = 3L * MiB;
 		readonly string? localDrive;
 		IntPtr query;
@@ -69,12 +70,16 @@ namespace VDF.GUI.Data {
 					if (!paused) {
 						paused = true;
 						WorkerPauseChanged?.Invoke(true);
+						PauseChanged?.Invoke(true);
 					}
 					if (token.WaitHandle.WaitOne(SampleMilliseconds)) token.ThrowIfCancellationRequested();
 				}
 			}
 			finally {
-				if (paused) WorkerPauseChanged?.Invoke(false);
+				if (paused) {
+					WorkerPauseChanged?.Invoke(false);
+					PauseChanged?.Invoke(false);
+				}
 			}
 		}
 
