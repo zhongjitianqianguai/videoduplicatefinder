@@ -60,9 +60,11 @@ namespace VDF.Core.Utils {
 			EnumerateFilesRecursive(initial, ignoreReadonly, ignoreReparsePoints, recursive, includeImages,
 				excludeFolders, cancellationToken, excludeGeneratedFrames, newlyExcluded).ToList();
 
-		internal static IEnumerable<FileInfo> EnumerateFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken, bool excludeGeneratedFrames = true, Func<string, bool>? newlyExcluded = null) {
+		internal static IEnumerable<FileInfo> EnumerateFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken, bool excludeGeneratedFrames = true, Func<string, bool>? newlyExcluded = null,
+			int directoryParallelism = 1, PauseTokenSource? pause = null) {
 			EnumerationOptions enumerationOptions = new() {
 				IgnoreInaccessible = true,
+				BufferSize = OperatingSystem.IsWindows() ? 64 * 1024 : 0,
 				AttributesToSkip = FileAttributes.System
 			};
 
@@ -81,13 +83,9 @@ namespace VDF.Core.Utils {
 			subFolders.Enqueue((root, null));
 			bool reportedUnknown = false;
 
-			while (subFolders.Count > 0) {
-				if (cancellationToken.IsCancellationRequested)
-					break;
-				var (currentFolder, ancestry) = subFolders.Dequeue();
-				var parentBranch = ancestry;
+			(List<FileInfo> Files, List<DirectoryInfo> Children) ReadFolder(DirectoryInfo currentFolder) {
 				string folder = currentFolder.FullName;
-				if (newlyExcluded?.Invoke(folder) == true) continue;
+				if (newlyExcluded?.Invoke(folder) == true) return ([], []);
 				var files = new List<FileInfo>();
 				var children = new List<DirectoryInfo>();
 				try {
@@ -99,53 +97,88 @@ namespace VDF.Core.Utils {
 							(!excludeGeneratedFrames || !GeneratedFramesFilter.IsGeneratedFramesVideo(entry.FileName))
 					}) {
 						if (cancellationToken.IsCancellationRequested) break;
+						if (pause?.IsPaused == true) pause.WaitWhilePaused(cancellationToken);
 						if (item is DirectoryInfo child) children.Add(child);
 						else {
 							if (newlyExcluded?.Invoke(folder) == true) break;
 							files.Add((FileInfo)item);
 						}
 					}
-					foreach (DirectoryInfo subFolder in children
-						.Where(d => !excludeFolders.Any(x => {
-							if (x.IndexOfAny(['*', '?']) < 0)
-								return d.FullName.Equals(x, StringComparison.OrdinalIgnoreCase);
-							bool hasSeparator = x.Contains(Path.DirectorySeparatorChar) || x.Contains(Path.AltDirectorySeparatorChar);
-							return hasSeparator
-								? System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.FullName)
-								: System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.Name);
-						}))) {
-						if (cancellationToken.IsCancellationRequested)
-							break;
-						if (newlyExcluded?.Invoke(folder) == true) break;
-						// Ordinary trees never need a physical identity lookup. Once a
-						// link has left the tree, even an ordinary child can lead back
-						// into it, so keep checking that branch until traversal ends.
-						if (ancestry == null && (subFolder.Attributes & FileAttributes.ReparsePoint) == 0) {
-							subFolders.Enqueue((subFolder, null));
-							continue;
-						}
-						parentBranch ??= DirectoryBranch.FromParents(currentFolder, root);
-						var childBranch = parentBranch.Child(subFolder);
-						bool? loop = childBranch.ReturnsToAncestor();
-						if (loop == true) {
-							Logger.Instance.TryInfo($"Skipping recursive directory path '{subFolder.FullName}'.");
-							continue;
-						}
-						if (loop == null && !reportedUnknown) {
-							Logger.Instance.TryInfo($"Cannot verify all directory identities under '{root.FullName}'. " +
-								$"Continuing with unresolved paths, first seen at '{subFolder.FullName}'.");
-							reportedUnknown = true;
-						}
-						subFolders.Enqueue((subFolder, childBranch));
-					}
 				}
 				catch (DirectoryNotFoundException) { }
+				catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return ([], []); }
 				catch (Exception e) {
-					Logger.Instance.TryInfo($"Failed to enumerate '{currentFolder.FullName}' because of: {e}");
+					Logger.Instance.TryInfo($"Failed to enumerate '{folder}' because of: {e}");
 				}
-				foreach (var file in files) {
+				return (files, children);
+			}
+
+			// Overlap independent directory reads only. Resolve aliases, enqueue
+			// children and publish files in the original breadth-first order.
+			int width = Math.Clamp(directoryParallelism, 1, 6);
+			var batchFolders = new (DirectoryInfo Folder, DirectoryBranch? Ancestry)[width];
+			var results = new (List<FileInfo> Files, List<DirectoryInfo> Children)[width];
+			var options = new ParallelOptions { MaxDegreeOfParallelism = width };
+			while (subFolders.Count > 0 && !cancellationToken.IsCancellationRequested) {
+				pause?.WaitWhilePaused(cancellationToken);
+				int count = Math.Min(width, subFolders.Count);
+				for (int i = 0; i < count; i++) batchFolders[i] = subFolders.Dequeue();
+				if (count == 1) results[0] = ReadFolder(batchFolders[0].Folder);
+				else Parallel.For(0, count, options, i => {
+					if (!cancellationToken.IsCancellationRequested) results[i] = ReadFolder(batchFolders[i].Folder);
+				});
+				for (int i = 0; i < count; i++) {
 					if (cancellationToken.IsCancellationRequested) yield break;
-					yield return file;
+					var (currentFolder, ancestry) = batchFolders[i];
+					var batch = results[i];
+					results[i] = default;
+					var parentBranch = ancestry;
+					string folder = currentFolder.FullName;
+					if (width > 1 && newlyExcluded?.Invoke(folder) == true) continue;
+					try {
+						foreach (DirectoryInfo subFolder in batch.Children
+							.Where(d => !excludeFolders.Any(x => {
+								if (x.IndexOfAny(['*', '?']) < 0)
+									return d.FullName.Equals(x, StringComparison.OrdinalIgnoreCase);
+								bool hasSeparator = x.Contains(Path.DirectorySeparatorChar) || x.Contains(Path.AltDirectorySeparatorChar);
+								return hasSeparator
+									? System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.FullName)
+									: System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.Name);
+							}))) {
+							if (cancellationToken.IsCancellationRequested)
+								break;
+							if (newlyExcluded?.Invoke(folder) == true) break;
+							// Ordinary trees never need a physical identity lookup. Once a
+							// link has left the tree, even an ordinary child can lead back
+							// into it, so keep checking that branch until traversal ends.
+							if (ancestry == null && (subFolder.Attributes & FileAttributes.ReparsePoint) == 0) {
+								subFolders.Enqueue((subFolder, null));
+								continue;
+							}
+							parentBranch ??= DirectoryBranch.FromParents(currentFolder, root);
+							var childBranch = parentBranch.Child(subFolder);
+							bool? loop = childBranch.ReturnsToAncestor();
+							if (loop == true) {
+								Logger.Instance.TryInfo($"Skipping recursive directory path '{subFolder.FullName}'.");
+								continue;
+							}
+							if (loop == null && !reportedUnknown) {
+								Logger.Instance.TryInfo($"Cannot verify all directory identities under '{root.FullName}'. " +
+									$"Continuing with unresolved paths, first seen at '{subFolder.FullName}'.");
+								reportedUnknown = true;
+							}
+							subFolders.Enqueue((subFolder, childBranch));
+						}
+					}
+					catch (DirectoryNotFoundException) { }
+					catch (Exception e) {
+						Logger.Instance.TryInfo($"Failed to enumerate '{currentFolder.FullName}' because of: {e}");
+					}
+					foreach (var file in batch.Files) {
+						if (cancellationToken.IsCancellationRequested) yield break;
+						if (width > 1 && newlyExcluded?.Invoke(folder) == true) break;
+						yield return file;
+					}
 				}
 			}
 		}

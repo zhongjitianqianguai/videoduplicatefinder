@@ -71,6 +71,8 @@ namespace VDF.GUI.ViewModels {
 				bool hasVideoPairs = rawCandidates
 					.GroupBy(item => item.GroupId)
 					.Any(group => group.Count(item => !item.IsImage) >= 2);
+				Logger.Instance.Info($"Incremental review: video rows={rawCandidates.Count(item => !item.IsImage):N0}, " +
+					$"image rows={rawCandidates.Count(item => item.IsImage):N0}, running video review={hasVideoPairs}.");
 				if (hasVideoPairs) {
 					string cliPath = DeepReviewCliPath;
 					if (!File.Exists(cliPath))
@@ -398,7 +400,7 @@ namespace VDF.GUI.ViewModels {
 			ShowThumbnailRetrievalProgressBar = true;
 			ThumbnailRetrievalProgressText = $"正在生成 {pending.Count:N0} 个源文件的缩略图";
 			Logger.Instance.Info($"Incremental thumbnails: {pending.Count:N0} distinct uncached source(s).");
-			await Scanner.RetrieveThumbnailsForItems(pending.Values.Select(copies => copies[0].ItemInfo), cancellationToken);
+			await Scanner.RetrieveIncrementalThumbnails(pending.Values.Select(copies => copies[0].ItemInfo), cancellationToken);
 			await Task.Run(() => {
 				foreach (var copies in pending.Values) {
 					cancellationToken.ThrowIfCancellationRequested();

@@ -59,6 +59,7 @@ namespace VDF.Core.Utils {
 	/// audio once keeps a resumable network audit practical.
 	/// </summary>
 	public sealed class AiUpscaleAnalysisCache {
+		internal bool BatchShortVideos { get; init; }
 		readonly record struct FileStamp(long Size, DateTime Modified, DateTime Created);
 		sealed class Entry(string path, FileStamp stamp) {
 			internal readonly string Path = path;
@@ -292,7 +293,9 @@ namespace VDF.Core.Utils {
 				.Select(fraction => TimeSpan.FromTicks((long)(higher.Duration.Ticks * fraction))).ToList();
 			var (lowerFrames, higherFrames) = await ExtractPairFramesAsync(
 				lower.Path, lowerPositions, higher.Path, higherPositions,
-				analysisWidth, analysisHeight, cancellationToken);
+				analysisWidth, analysisHeight, cancellationToken,
+				cache?.BatchShortVideos == true && lower.Duration.TotalSeconds is > 0 and < 1 &&
+					higher.Duration.TotalSeconds is > 0 and < 1);
 
 			if (lowerFrames.Count < 2)
 				return Inconclusive(lower.Path, higher.Path, "FFmpeg could not decode enough matching frames.");
@@ -452,13 +455,20 @@ namespace VDF.Core.Utils {
 		static async Task<(List<byte[]> Lower, List<byte[]> Higher)> ExtractPairFramesAsync(
 			string lowerPath, IReadOnlyList<TimeSpan> lowerPositions,
 			string higherPath, IReadOnlyList<TimeSpan> higherPositions,
-			int width, int height, CancellationToken cancellationToken) {
+			int width, int height, CancellationToken cancellationToken, bool batchShortVideos = false) {
+			// Only the initial nine normalized positions are eligible. Alignment
+			// retries and other callers retain the original independent seeks.
+			async Task<List<byte[]>> ReadFrames(string path, IReadOnlyList<TimeSpan> positions) {
+				if (batchShortVideos && FfmpegEngine.EffectiveHardwareAccelerationMode is FFHardwareAccelerationMode.cuda or FFHardwareAccelerationMode.auto) {
+					var batch = FfmpegEngine.TryShortAnalysisBatch(path, positions, width, height, cancellationToken);
+					if (batch != null) return [.. batch];
+				}
+				return await FfmpegEngine.ExtractGrayFramesAsync(path, positions, width, height, cancellationToken) ?? new();
+			}
 			if (ShareStorageRoot(lowerPath, higherPath) ||
 				FfmpegEngine.EffectiveHardwareAccelerationMode != FFHardwareAccelerationMode.none) {
-				List<byte[]> lower = await FfmpegEngine.ExtractGrayFramesAsync(
-					lowerPath, lowerPositions, width, height, cancellationToken) ?? new();
-				List<byte[]> higher = await FfmpegEngine.ExtractGrayFramesAsync(
-					higherPath, higherPositions, width, height, cancellationToken) ?? new();
+				var lower = await ReadFrames(lowerPath, lowerPositions);
+				var higher = await ReadFrames(higherPath, higherPositions);
 				return (lower, higher);
 			}
 

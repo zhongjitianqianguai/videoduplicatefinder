@@ -66,6 +66,145 @@ public sealed class ComparisonPipelineTests : IDisposable {
 		Assert.IsType<HashSet<string>>(engine.LastIncrementalPaths).UnionWith(changed.Select(e => e.Path));
 	}
 
+	[Theory]
+	[InlineData(1)]
+	[InlineData(-1)]
+	[InlineData(3)]
+	public void FreshDirectoryValidationMatchesIndividualProbesAndKeepsComparisonOrder(int workers) {
+		engine.Settings.IncludeNonExistingFiles = false;
+		engine.Settings.MaxDegreeOfParallelism = workers;
+		var frame = new byte[1024];
+		new Random(657).NextBytes(frame);
+		var rows = new List<FileEntry>();
+		foreach (var name in new[] { "dense", "目录", ".other", "empty", "sparse" }) {
+			var folder = directory.CreateSubdirectory(name);
+			for (int i = 0; i < (name == "sparse" ? 2 : 20); i++) {
+				var row = Add(Path.Combine(name, $"{i} 影片.mp4"), frame, 60);
+				if (i == 1) Directory.CreateDirectory(row.Path);
+				else if (i != 3) File.WriteAllText(row.Path, "test");
+				rows.Add(row);
+			}
+			if (name == "empty") folder.Delete(true);
+		}
+		var original = DatabaseUtils.Database.ToArray();
+		SetChanged(rows[0], rows[3], rows[22]);
+		var updates = new List<int>();
+		engine.Progress += (_, e) => updates.Add(e.CurrentPosition);
+		engine.ValidateCachedEntries(rows, new(), default, "validating");
+		Assert.Equal(rows.Count, updates[^1]);
+		Assert.True(updates.SequenceEqual(updates.Order()));
+		Assert.Equal(original, DatabaseUtils.Database.ToArray());
+		Assert.All(rows, row => Assert.Equal(File.Exists(row.Path), !row.invalid));
+		Assert.DoesNotContain(rows[3].Path, engine.LastIncrementalPaths);
+		Assert.Equal(2, engine.LastIncrementalPaths.Count);
+		engine.Settings.MaxDegreeOfParallelism = 1;
+		engine.ScanForDuplicates();
+		var result = engine.Duplicates.OrderBy(d => d.Path).Select(d => (d.Path,d.Similarity,d.Flags)).ToArray();
+		Assert.NotEmpty(result);
+		foreach (var row in rows) row.invalid = !File.Exists(row.Path);
+		engine.Duplicates.Clear();
+		engine.ScanForDuplicates();
+		Assert.Equal(result, engine.Duplicates.OrderBy(d => d.Path).Select(d => (d.Path,d.Similarity,d.Flags)).ToArray());
+		engine.CompleteIncrementalScan();
+		Assert.Equal(rows[3].Path, Assert.Single(IncrementalScanStateStore.Load(directory.FullName).ChangedPaths));
+	}
+
+	[Fact]
+	public void RevalidationDoesNotKeepPositiveOrNegativeDirectoryResultsBetweenRuns() {
+		engine.Settings.IncludeNonExistingFiles = false;
+		var rows = Enumerable.Range(0, 15).Select(i => Add($"item{i}.mp4", new byte[1024], 4)).ToArray();
+		foreach (var row in rows) File.WriteAllText(row.Path, "");
+		engine.ValidateCachedEntries(rows, new(), default, "validate");
+		Assert.All(rows, row => Assert.False(row.invalid));
+		File.Delete(rows[2].Path);
+		File.Move(rows[3].Path, rows[3].Path + ".other");
+		Directory.CreateDirectory(rows[3].Path);
+		engine.ValidateCachedEntries(rows, new(), default, "validate");
+		Assert.Equal(2, rows.Count(r => r.invalid));
+		File.WriteAllText(rows[2].Path, "");
+		engine.ValidateCachedEntries(rows, new(), default, "validate");
+		Assert.Same(rows[3], Assert.Single(rows, r => r.invalid));
+		engine.Settings.IncludeNonExistingFiles = true;
+		engine.ValidateCachedEntries(rows, new(), default, "validate");
+		Assert.All(rows, row => Assert.False(row.invalid));
+	}
+
+	[Fact]
+	public void DirectoryProbeOnlyAcceptsExactRegularFilesAndDiscardsInterruptedResults() {
+		var rows = Enumerable.Range(0, 10).Select(i => Add($"clip{i}.mp4", new byte[1024], 4)).ToList();
+		foreach (var row in rows.Take(7)) File.WriteAllText(row.Path, "");
+		rows[5].Flags |= EntryFlags.ReparsePoint;
+		rows[6].Flags |= EntryFlags.MissingAtLastScan;
+		Directory.CreateDirectory(rows[7].Path);
+		File.WriteAllText(Path.Combine(directory.FullName, "CLIP8.mp4"), "");
+		var found = FileAvailability.ReadComparisonDirectory(directory.FullName, rows, new(), default);
+		Assert.NotNull(found);
+		Assert.True(found.SetEquals(rows.Take(5).Select(row => row.Path)));
+		Assert.Null(FileAvailability.ReadComparisonDirectory(directory.FullName, rows.Take(3).ToList(), new(), default));
+		Assert.Null(FileAvailability.ReadComparisonDirectory(Path.Combine(directory.FullName, "unavailable"), rows, new(), default));
+		IEnumerable<string?> Fault(string folder) {
+			yield return rows[0].Path;
+			throw new IOException("share disconnected");
+		}
+		Assert.Null(FileAvailability.ReadComparisonDirectory(directory.FullName, rows, new(), default, Fault));
+		Assert.Null(FileAvailability.ReadComparisonDirectory(directory.FullName, rows, new(), default,
+			_ => throw new UnauthorizedAccessException()));
+		using var cancellation = new CancellationTokenSource();
+		IEnumerable<string?> Stop(string folder) {
+			yield return rows[0].Path;
+			cancellation.Cancel();
+			yield return rows[1].Path;
+		}
+		Assert.ThrowsAny<OperationCanceledException>(() =>
+			FileAvailability.ReadComparisonDirectory(directory.FullName, rows, new(), cancellation.Token, Stop));
+	}
+
+	[Fact]
+	public void DirectoryValidationKeepsFilterRulesAndDefersOnlyOutOfScopeChanges() {
+		engine.Settings.ScanAgainstEntireDatabase = false;
+		engine.Settings.IncludeNonExistingFiles = false;
+		engine.Settings.IncludeList.Add(directory.FullName);
+		engine.Settings.BlackList.Add("excluded*");
+		engine.Settings.FilterByFilePathNotContains = true;
+		engine.Settings.FilePathNotContainsTexts.Add("*ignored*");
+		engine.Settings.IgnoreReparsePoints = true;
+		var paths = new[] { "ok.mp4", "ignored.mp4", "link.mp4", "manually.mp4", "a_frames.mp4",
+			"excluded-1/skip.mp4", "sub/test.mp4", "cached.mp4", "off.mp4" };
+		var rows = paths.Select(name => Add(name, Enumerable.Repeat((byte)90, 1024).ToArray(), 4)).ToArray();
+		foreach (var row in rows) {
+			Directory.CreateDirectory(row.Folder);
+			File.WriteAllText(row.Path, "");
+		}
+		rows[2].Flags |= EntryFlags.ReparsePoint | EntryFlags.ReparsePointChecked;
+		rows[3].Flags |= EntryFlags.ManuallyExcluded;
+		rows[7].Flags |= EntryFlags.TooDark;
+		engine.Settings.ExcludeGeneratedFrames = true;
+		engine.Settings.IncludeSubDirectories = false;
+		SetChanged(rows);
+		engine.ValidateCachedEntries(rows, new(), default, "validate");
+		Assert.Equal(new[] {0,7,8}, Enumerable.Range(0, rows.Length).Where(i => !rows[i].invalid));
+		Assert.False(rows[7].Flags.Has(EntryFlags.TooDark));
+		engine.CompleteIncrementalScan();
+		Assert.Equal(rows[6].Path, Assert.Single(IncrementalScanStateStore.Load(directory.FullName).ChangedPaths));
+	}
+
+	[Fact]
+	public async Task DirectoryValidationHonoursCancellationWhilePausedAndLiveExclusions() {
+		engine.Settings.IncludeNonExistingFiles = false;
+		var rows = Enumerable.Range(0, 64).Select(i => Add($"sample-{i}.mp4", new byte[1024], 4)).ToArray();
+		foreach (var row in rows) File.WriteAllText(row.Path, "");
+		var pause = new PauseTokenSource { IsPaused = true };
+		using var stopped = new CancellationTokenSource();
+		var work = Task.Run(() => engine.ValidateCachedEntries(rows, pause, stopped.Token, "validate"));
+		stopped.CancelAfter(100);
+		await Assert.ThrowsAnyAsync<OperationCanceledException>(() => work.WaitAsync(TimeSpan.FromSeconds(5)));
+		engine.Progress += (_, _) => engine.LiveBlacklist = new ScanEngine.LiveExclusions([directory.FullName]);
+		engine.ValidateCachedEntries(rows, new(), default, "validate");
+		Assert.All(rows.Skip(1), row => Assert.True(row.invalid));
+		engine.ScanForDuplicates();
+		Assert.Empty(engine.Duplicates);
+	}
+
 	[Fact]
 	public void ChangedCandidates_VisitOnlyLaterPairsWithAChangedEndpoint() {
 		var candidates = new ScanEngine.ComparisonCandidates();
@@ -140,6 +279,48 @@ public sealed class ComparisonPipelineTests : IDisposable {
 	}
 
 	[Fact]
+	public async Task Incremental_MirroredVideoSurvivesThreeMemberGroupValidation() {
+		var frame = new byte[1024];
+		new Random(1978).NextBytes(frame);
+		var first = Add("a.mp4", frame, 60);
+		var second = Add("b.mp4", frame, 60);
+		var changed = Add("mirror.mp4", GrayBytesUtils.FlipGrayScale(frame), 60);
+		// Recompute real hashes so both orientations use the same hashing path.
+		foreach (var entry in DatabaseUtils.Database) entry.PHashes.Clear();
+		engine.Settings.CompareHorizontallyFlipped = true;
+		SetChanged(changed);
+
+		await CompareThroughGroupingAsync();
+
+		var group = Assert.Single(engine.Duplicates.GroupBy(item => item.GroupId));
+		Assert.Equal(new[] { first.Path, second.Path, changed.Path }.Order(), group.Select(item => item.Path).Order());
+		Assert.Equal(DuplicateFlags.Flipped, group.Single(item => item.Path == changed.Path).Flags);
+	}
+
+	[Fact]
+	public async Task Incremental_MutuallyBlacklistedOldVideosKeepEveryMatchWithNewVideo() {
+		var frame = new byte[1024];
+		new Random(5671).NextBytes(frame);
+		var old = new[] { Add("a.mp4", frame, 60), Add("b.mp4", frame, 60), Add("c.mp4", frame, 60) };
+		var changed = Add("new.mp4", frame, 60);
+		for (int i = 0; i < old.Length; i++)
+			for (int j = i + 1; j < old.Length; j++)
+				engine.PairBlacklist.Add(new PathPair(old[i].Path, old[j].Path));
+		SetChanged(changed);
+
+		await CompareThroughGroupingAsync();
+
+		var pairs = engine.Duplicates.GroupBy(item => item.GroupId).Select(group => {
+			var paths = group.Select(item => item.Path).ToArray();
+			Assert.Equal(2, paths.Length);
+			return new PathPair(paths[0], paths[1]);
+		}).ToArray();
+		Assert.Equal(3, pairs.Length);
+		Assert.All(pairs, pair => Assert.DoesNotContain(pair, engine.PairBlacklist));
+		Assert.All(old, entry => Assert.Contains(new PathPair(entry.Path, changed.Path), pairs));
+	}
+
+	[Fact]
 	public void LiveExclusionAfterFirstRow_RemovesAlreadyGroupedMember() {
 		var frame = new byte[1024];
 		var first = Add("first.png", frame);
@@ -169,6 +350,15 @@ public sealed class ComparisonPipelineTests : IDisposable {
 		engine.Settings.EnablePartialClipDetection = true;
 		engine.Settings.PartialClipRequireVisualMatch = false;
 		engine.Settings.PartialClipSimilarityThreshold = 1.0;
+		await CompareThroughGroupingAsync();
+		Assert.Equal(2, engine.Duplicates.Count);
+		Assert.Contains(engine.Duplicates, d => d.Path == longest.Path);
+		var match = engine.Duplicates.Single(d => d.Path == clip.Path);
+		Assert.Equal(DuplicateFlags.PartialClip, match.Flags);
+		Assert.Equal(TimeSpan.FromSeconds(100), match.PartialClipOffset);
+	}
+
+	async Task CompareThroughGroupingAsync() {
 		DatabaseUtils.SaveDatabase();
 		var completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 		engine.ScanDone += (_, _) => completed.TrySetResult(true);
@@ -176,11 +366,6 @@ public sealed class ComparisonPipelineTests : IDisposable {
 		try {
 			engine.StartCompare();
 			Assert.True(await completed.Task.WaitAsync(TimeSpan.FromSeconds(5)), engine.LastScanError?.ToString());
-			Assert.Equal(2, engine.Duplicates.Count);
-			Assert.Contains(engine.Duplicates, d => d.Path == longest.Path);
-			var match = engine.Duplicates.Single(d => d.Path == clip.Path);
-			Assert.Equal(DuplicateFlags.PartialClip, match.Flags);
-			Assert.Equal(TimeSpan.FromSeconds(100), match.PartialClipOffset);
 		}
 		finally {
 			if (!completed.Task.IsCompleted) {

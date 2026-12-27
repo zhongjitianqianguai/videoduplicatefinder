@@ -21,6 +21,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using VDF.CLI.Output;
+using VDF.Core;
 using VDF.Core.FFTools;
 using VDF.Core.Utils;
 using VDF.Core.ViewModels;
@@ -335,8 +336,10 @@ namespace VDF.CLI.Commands {
 					.Select(candidate => CreateManualQueueEntry(
 						candidate, pairRecords[candidate.Pair], cache, currentIdentities))
 					.ToList();
-				await decisionStore.EnsureManualReviewQueueEntriesAsync(
+				var queueResult = await decisionStore.EnsureManualReviewQueueEntriesAsync(
 					requiredQueueEntries, cancellationToken);
+				Console.Error.WriteLine($"Manual review queue: added or refreshed={queueResult.AddedEntries}, " +
+					$"removed={queueResult.RemovedEntries}, total={queueResult.FinalEntryCount}.");
 			}
 
 			var newExclusions = orderedRecords.Where(record => record.AppliedAsExclusion)
@@ -713,19 +716,27 @@ namespace VDF.CLI.Commands {
 			};
 		}
 
+		static TimeSpan ReviewPosition(DuplicateItem item, double fraction) =>
+			item.Duration.TotalSeconds is > 0 and < 1
+				? TimeSpan.FromSeconds(MediaInfo.SampleSeconds(item.Duration.TotalSeconds, fraction, item.Fps))
+				: TimeSpan.FromTicks((long)(item.Duration.Ticks * fraction));
+
 		static VideoPairFeatures ToPairFeatures(DuplicateItem item, VideoReviewFeatureCacheEntry entry) {
 			var frames = entry.GrayFrames.Select((bytes, index) => new VideoPairFrameFeature(
-				item.Duration.TotalSeconds * SampleFractions[index],
+				ReviewPosition(item, SampleFractions[index]).TotalSeconds,
 				VideoReviewFeatureCache.FrameWidth, VideoReviewFeatureCache.FrameHeight,
-				bytes, IsFlat(bytes))).ToList();
+				bytes, IsFlat(bytes)));
+			// Multiple contact-sheet slots can point to one actual frame. They
+			// cannot count as independent evidence for an automatic exclusion.
+			if (item.Duration.TotalSeconds is > 0 and < 1)
+				frames = frames.DistinctBy(frame => frame.TimeSeconds);
 			AiUpscaleDetector.TryGetDimensions(item, out int width, out int height);
-			return new VideoPairFeatures(item.Path, item.Duration.TotalSeconds, width, height, frames);
+			return new VideoPairFeatures(item.Path, item.Duration.TotalSeconds, width, height, frames.ToList());
 		}
 
 		static async Task<VideoReviewFeatureCacheEntry> ExtractFeaturesAsync(
 			DuplicateItem item, VideoReviewFileIdentity identity, CancellationToken cancellationToken) {
-			var positions = SampleFractions.Select(fraction =>
-				TimeSpan.FromTicks((long)(item.Duration.Ticks * fraction))).ToList();
+			var positions = SampleFractions.Select(fraction => ReviewPosition(item, fraction)).ToList();
 			List<byte[]>? bgraFrames = await FfmpegEngine.ExtractBgraFramesAsync(
 				item.Path, positions, VideoReviewFeatureCache.FrameWidth,
 				VideoReviewFeatureCache.FrameHeight, cancellationToken);
@@ -779,7 +790,7 @@ namespace VDF.CLI.Commands {
 				DurationSeconds = item.Duration.TotalSeconds,
 				Width = width,
 				Height = height,
-				SampleTimesSeconds = SampleFractions.Select(value => item.Duration.TotalSeconds * value).ToArray(),
+				SampleTimesSeconds = SampleFractions.Select(value => ReviewPosition(item, value).TotalSeconds).ToArray(),
 				CacheFile = cache.GetCacheFilePath(identity),
 				ContactSheetFile = cache.GetContactSheetFilePath(identity),
 				Status = status,

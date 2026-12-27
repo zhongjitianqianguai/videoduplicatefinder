@@ -126,6 +126,22 @@ public sealed class DiskIncrementalMergeTests {
 				.Select(g => (old.Contains(g.Key) ? g.Key.ToString() : "new") + "|" + string.Join(",", g.Select(i => $"{i.Path}:{i.SizeLong}")))
 				.Order(StringComparer.Ordinal).ToArray();
 			Assert.Equal(Snapshot(reference.Items), Snapshot(actual.Select(r => r.Item.ItemInfo)));
+			PathPair[] reviews = [new("one", "two"), new("pivot", "other1"), new("missing", "alone"),
+				new("Ä", "ä"), new("pruned", "stale"), new("one", "missing"), new("one", "one")];
+			var reviewOnly = index.FindIncrementalReviewGroups([], reviews, default);
+			Assert.Contains(unrelated, reviewOnly);
+			Assert.Contains(gone, reviewOnly);
+			var combined = index.PlanIncrementalMerge(candidates, changed, default, reviews);
+			Assert.True(reviewOnly.SetEquals(combined.ReviewGroups));
+			Assert.DoesNotContain(unrelated, combined.ChangedGroups);
+			Assert.Equal(plan.AddedRows, combined.AddedRows);
+			Assert.Equal(plan.RemovedRows, combined.RemovedRows);
+			Assert.Equal(plan.NewGroupIds.Count, combined.NewGroupIds.Count);
+			Assert.Equal(Snapshot(reference.Items), Snapshot(index.ReadIncrementalGroups(combined, default)
+				.SelectMany(g => g).Select(r => r.Item.ItemInfo)));
+			Assert.Throws<OperationCanceledException>(() =>
+				index.PlanIncrementalMerge(candidates, changed, new CancellationToken(true), reviews));
+			Assert.True(reviewOnly.SetEquals(index.FindIncrementalReviewGroups([], reviews, default)));
 			Assert.Equal(new[] { bridge, shared1 }.Order(), index.FindIncrementalReviewGroups(["outside"], [
 				new PathPair("pivot", "other1"), new PathPair("other1", "other2"), new PathPair("pruned", "stale")], CancellationToken.None).Order());
 			Assert.Contains(gone, plan.ChangedGroups);

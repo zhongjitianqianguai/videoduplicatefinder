@@ -195,6 +195,178 @@ public sealed class ApplicationFlowTests : IDisposable {
 		Assert.False(entry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ThumbnailError));
 	}
 
+	async Task<(Settings Settings, string Original, string Copy)> AddCopyAfterInitialScan(string subfolder) {
+		Skip.If(!ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists, "FFmpeg/FFprobe are unavailable.");
+		string original = Path.Combine(directory, "original.mp4");
+		Assert.True(VDF.TestSupport.TestVideoGenerator.GenerateH264_8bit(FfmpegEngine.FFmpegPath, original));
+		var settings = new Settings { CustomDatabaseFolder = directory, IncludeList = [directory], ThumbnailCount = 2 };
+		var initial = await ScanVideos(settings);
+		Assert.Equal(original, Assert.Single(initial.LastIncrementalPaths));
+		Assert.Empty(initial.Duplicates);
+		initial.CompleteIncrementalScan();
+		string copy = Path.Combine(Directory.CreateDirectory(Path.Combine(directory, subfolder)).FullName, "copy.mp4");
+		File.Copy(original, copy);
+		return (settings, original, copy);
+	}
+
+	async Task AssertCopyComparedOnce(Settings settings, string original, string copy) {
+		Assert.True(await ScanEngine.LoadDatabase(directory));
+		var scan = await ScanVideos(settings);
+		Assert.Equal(copy, Assert.Single(scan.LastIncrementalPaths));
+		Assert.Empty(scan.LastRemovedPaths);
+		Assert.Equal(new[] { original, copy }.Order(), scan.Duplicates.Select(item => item.Path).Order());
+		Assert.Equal(copy, Assert.Single(IncrementalScanStateStore.Load(directory).ChangedPaths));
+		scan.CompleteIncrementalScan();
+		Assert.False(scan.HasPendingIncrementalScan);
+		Assert.True(await ScanEngine.LoadDatabase(directory));
+		var unchanged = await ScanVideos(settings);
+		Assert.Empty(unchanged.LastIncrementalPaths);
+		Assert.Empty(unchanged.LastRemovedPaths);
+		Assert.Empty(unchanged.Duplicates);
+		unchanged.CompleteIncrementalScan();
+		Assert.False(unchanged.HasPendingIncrementalScan);
+	}
+
+	[SkippableFact]
+	public async Task IncrementalScan_NewVideoInDotFolderMatchesCachedVideoOnce() {
+		var (settings, original, copy) = await AddCopyAfterInitialScan(".archive");
+		await AssertCopyComparedOnce(settings, original, copy);
+	}
+
+	[SkippableTheory]
+	[InlineData(1, false)]
+	[InlineData(1, true)]
+	[InlineData(2, false)]
+	[InlineData(9, false)]
+	public async Task IncrementalScan_RecoversLegacyZeroDurationAndMatchesNewShortVideo(int frames, bool audioTail) {
+		Skip.If(!ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists, "FFmpeg/FFprobe are unavailable.");
+		string original = Path.Combine(directory, "short.mp4"), copy = Path.Combine(directory, "copy.mp4");
+		Assert.True(VDF.TestSupport.TestVideoGenerator.GenerateShortVideo(FfmpegEngine.FFmpegPath, original, frames, audioTail));
+		var settings = new Settings { CustomDatabaseFolder = directory, IncludeList = [directory], ThumbnailCount = 5 };
+		var entry = new FileEntry(original) { mediaInfo = FFProbeEngine.GetMediaInfo(original, false) };
+		Assert.NotNull(entry.mediaInfo);
+		entry.mediaInfo.Duration = TimeSpan.Zero;
+		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, [0.5f], 0, false));
+		DatabaseUtils.Database.Add(entry);
+		DatabaseUtils.SaveDatabase();
+		File.Copy(original, copy);
+		var scan = await ScanVideos(settings);
+		Assert.Equal(2, scan.Duplicates.Count);
+		Assert.All(scan.Duplicates, item => Assert.InRange(item.Duration.TotalSeconds, frames / 15d - .001, frames / 15d + .001));
+		Assert.Equal(2, scan.LastIncrementalPaths.Count);
+		scan.CompleteIncrementalScan();
+		Assert.False(scan.HasPendingIncrementalScan);
+		Assert.True(await ScanEngine.LoadDatabase(directory));
+		var next = await ScanVideos(settings);
+		Assert.Empty(next.LastIncrementalPaths);
+		Assert.Empty(next.Duplicates);
+	}
+
+	[SkippableFact]
+	public async Task IncrementalScan_RetriesLegacyDarkFrameAfterTemporaryProbeFailure() {
+		Skip.If(!OperatingSystem.IsWindows() || !ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists,
+			"Requires Windows file locking and FFmpeg.");
+		string original = Path.Combine(directory, "legacy.mp4"), copy = Path.Combine(directory, "copy.mp4");
+		Assert.True(VDF.TestSupport.TestVideoGenerator.GenerateShortVideo(FfmpegEngine.FFmpegPath, original, 9));
+		var settings = new Settings { CustomDatabaseFolder = directory, IncludeList = [directory] };
+		var old = new FileEntry(original) { mediaInfo = FFProbeEngine.GetMediaInfo(original, false) };
+		Assert.NotNull(old.mediaInfo);
+		old.mediaInfo.Duration = TimeSpan.Zero;
+		old.grayBytes[0] = new byte[1024];
+		old.Flags.Set(EntryFlags.TooDark);
+		DatabaseUtils.Database.Add(old);
+		DatabaseUtils.SaveDatabase();
+		File.Copy(original, copy);
+		using (File.Open(original, FileMode.Open, FileAccess.Read, FileShare.None)) {
+			var locked = await ScanVideos(settings);
+			Assert.Empty(locked.Duplicates);
+			locked.CompleteIncrementalScan();
+		}
+		await AssertCopyComparedOnce(settings, copy, original);
+	}
+
+	[SkippableFact]
+	public async Task IncrementalScan_RestoredSameIdentityVideoIsComparedAgain() {
+		var (settings, original, copy) = await AddCopyAfterInitialScan("incoming");
+		await AssertCopyComparedOnce(settings, original, copy);
+		var identity = ScanEngine.GetFileIdentity(new FileEntry(copy));
+		string parked = copy + ".offline";
+		File.Move(copy, parked);
+		var removed = await ScanVideos(settings);
+		Assert.Equal(copy, Assert.Single(removed.LastRemovedPaths));
+		removed.CompleteIncrementalScan();
+		File.Move(parked, copy);
+		Assert.True(ScanEngine.HasSameFileIdentity(identity, new FileEntry(copy)));
+		await AssertCopyComparedOnce(settings, original, copy);
+	}
+
+	[SkippableFact]
+	public async Task IncrementalScan_WindowsIncludeCaseChangeKeepsCachedVideoInScope() {
+		Skip.If(!OperatingSystem.IsWindows(), "Windows path comparison");
+		var (settings, original, copy) = await AddCopyAfterInitialScan("incoming");
+		settings.IncludeList = [directory.ToUpperInvariant()];
+		var scan = await ScanVideos(settings);
+		Assert.Equal(2, scan.Duplicates.Count);
+		Assert.Contains(scan.Duplicates, item => PathComparer.ForCurrentPlatform.Equals(item.Path, original));
+		Assert.Contains(scan.Duplicates, item => PathComparer.ForCurrentPlatform.Equals(item.Path, copy));
+	}
+
+	[SkippableTheory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task IncrementalScan_DefersUncomparedVideoUntilItIsInScopeAndAvailable(bool moveAfterHashing) {
+		var (settings, original, copy) = await AddCopyAfterInitialScan("incoming");
+		string parked = copy + ".offline";
+		ScanEngine deferred;
+		if (moveAfterHashing) {
+			deferred = await ScanVideos(settings, afterHashing: () => File.Move(copy, parked));
+			Assert.True(File.Exists(parked));
+		}
+		else {
+			// Simulate interruption after comparison, before the result package was committed.
+			var interrupted = await ScanVideos(settings);
+			Assert.Equal(2, interrupted.Duplicates.Count);
+			Assert.Equal(copy, Assert.Single(IncrementalScanStateStore.Load(directory).ChangedPaths));
+			Assert.True(await ScanEngine.LoadDatabase(directory));
+			settings.IncludeSubDirectories = false;
+			deferred = await ScanVideos(settings);
+		}
+		Assert.Empty(deferred.LastIncrementalPaths);
+		Assert.Empty(deferred.LastRemovedPaths);
+		Assert.Empty(deferred.Duplicates);
+		deferred.CompleteIncrementalScan();
+		Assert.Equal(copy, Assert.Single(IncrementalScanStateStore.Load(directory).ChangedPaths));
+		if (moveAfterHashing) File.Move(parked, copy);
+		settings.IncludeSubDirectories = true;
+		await AssertCopyComparedOnce(settings, original, copy);
+	}
+
+	[SkippableFact]
+	public async Task IncrementalScan_RetriesStandaloneThumbnailErrorOnlyWhenEnabled() {
+		using var guard = new VDF.IntegrationTests.Fixtures.FfmpegStaticStateGuard();
+		var (settings, original, copy) = await AddCopyAfterInitialScan("incoming");
+		// A full scan can leave valid metadata and a sampling failure without any pending probe.
+		settings.CustomFFArguments = "-vf vdf_nonexistent_filter";
+		var failed = await ScanVideos(settings, incremental: false);
+		Assert.Empty(failed.Duplicates);
+		var entry = DatabaseUtils.Database.Single(e => e.Path == copy);
+		Assert.NotNull(entry.mediaInfo);
+		Assert.True(entry.Flags.Has(EntryFlags.ThumbnailError));
+		Assert.False(entry.Flags.Any(EntryFlags.MetadataError | EntryFlags.ProbeComparisonPending));
+		settings.CustomFFArguments = string.Empty;
+		var skipped = await ScanVideos(settings);
+		Assert.Empty(skipped.LastIncrementalPaths);
+		Assert.Empty(skipped.Duplicates);
+		Assert.Empty(DatabaseUtils.Database.Single(e => e.Path == copy).grayBytes);
+		skipped.CompleteIncrementalScan();
+
+		settings.AlwaysRetryFailedSampling = true;
+		await AssertCopyComparedOnce(settings, original, copy);
+		entry = DatabaseUtils.Database.Single(e => e.Path == copy);
+		Assert.Equal(settings.ThumbnailCount, entry.grayBytes.Count);
+		Assert.False(entry.Flags.Any(EntryFlags.ThumbnailError | EntryFlags.ProbeComparisonPending));
+	}
+
 	[SkippableFact]
 	public async Task IncrementalProbe_LockedChangedVideoRetainsGroupAndComparesAfterRecovery() {
 		Skip.If(!OperatingSystem.IsWindows(), "The fixture uses a Windows exclusive file lock.");
@@ -398,6 +570,42 @@ public sealed class ApplicationFlowTests : IDisposable {
 	}
 
 	[SkippableFact]
+	public async Task IncrementalValidation_RechecksCachedSiblingsAfterHashingAndRestoresDeferredPair() {
+		Skip.If(!ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists, "FFmpeg/FFprobe are unavailable.");
+		var paths = Enumerable.Range(0, 7).Select(i => Path.Combine(directory, $"sibling-{i}.mp4")).ToArray();
+		Assert.True(VDF.TestSupport.TestVideoGenerator.GenerateShortVideo(FfmpegEngine.FFmpegPath, paths[0], 9));
+		foreach (var path in paths.Skip(1).Take(5)) File.Copy(paths[0], path);
+		var settings = new Settings {
+			CustomDatabaseFolder = directory, IncludeList = [directory], ThumbnailCount = 5,
+			MaxDegreeOfParallelism = 3, Percent = 95
+		};
+		var initial = await ScanVideos(settings);
+		Assert.Equal(6, initial.Duplicates.Count);
+		initial.CompleteIncrementalScan();
+		File.Copy(paths[0], paths[6]);
+		string temporary = paths[6] + ".offline";
+		var changed = await ScanVideos(settings, afterHashing: () => {
+			File.Delete(paths[1]);
+			Directory.CreateDirectory(paths[1]);
+			File.Move(paths[6], temporary);
+		});
+		Assert.Empty(changed.Duplicates);
+		Assert.Empty(changed.LastIncrementalPaths);
+		Assert.True(DatabaseUtils.Database.Single(row => row.Path == paths[1]).invalid);
+		Assert.True(DatabaseUtils.Database.Single(row => row.Path == paths[6]).invalid);
+		changed.CompleteIncrementalScan();
+		Assert.Equal(paths[6], Assert.Single(IncrementalScanStateStore.Load(directory).ChangedPaths));
+		File.Move(temporary, paths[6]);
+		Assert.True(await ScanEngine.LoadDatabase(directory));
+		var restored = await ScanVideos(settings);
+		Assert.Equal(paths[6], Assert.Single(restored.LastIncrementalPaths));
+		Assert.Equal(paths.Where(path => path != paths[1]).Order(), restored.Duplicates.Select(row => row.Path).Order());
+		Assert.Single(restored.Duplicates.Select(row => row.GroupId).Distinct());
+		restored.CompleteIncrementalScan();
+		Assert.Empty(IncrementalScanStateStore.Load(directory).ChangedPaths);
+	}
+
+	[SkippableFact]
 	public async Task IncrementalCachedVideoRemovedAfterEnumerationDoesNotAcquirePermanentFailureFlags() {
 		Skip.If(!ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists, "FFmpeg/FFprobe are unavailable.");
 		string path = Write("cached.mp4", "synthetic cached file");
@@ -496,15 +704,69 @@ public sealed class ApplicationFlowTests : IDisposable {
 		Assert.True(File.Exists(processed));
 	}
 
-	static async Task<ScanEngine> ScanVideos(Settings settings, bool incremental = true) {
+	static async Task<ScanEngine> ScanVideos(Settings settings, bool incremental = true, Action? afterHashing = null) {
 		var engine = new ScanEngine { Settings = settings };
 		var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		if (afterHashing != null) engine.BuildingHashesDone += (_, _) => afterHashing();
 		engine.ScanDone += (_, _) => done.TrySetResult();
 		engine.ScanAborted += (_, _) => done.TrySetException(engine.LastScanError ?? new InvalidOperationException("Scan aborted."));
 		if (incremental) engine.StartIncrementalSearch();
 		else engine.StartSearch();
 		await done.Task.WaitAsync(TimeSpan.FromSeconds(45));
 		return engine;
+	}
+
+	[SkippableFact]
+	public async Task IncrementalScan_UnchangedFailedImagesRespectRetryAndChangedIdentity() {
+		Skip.If(!ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists, "FFmpeg/FFprobe are unavailable.");
+		var image = new byte[64 * 64 * 4];
+		new Random(17).NextBytes(image);
+		var bytes = FfmpegEngine.EncodeJpegFromBgra(image, 64, 64);
+		Assert.NotNull(bytes);
+		string path = Path.Combine(directory, "cached.jpg");
+		File.WriteAllBytes(path, bytes);
+		var previous = new FileEntry(path);
+		previous.Flags.Set(EntryFlags.ThumbnailError);
+		DatabaseUtils.Database.Add(previous);
+		DatabaseUtils.SaveDatabase();
+		var settings = new Settings { CustomDatabaseFolder = directory, IncludeList = [directory], IncludeImages = true };
+		var noRetry = await ScanVideos(settings);
+		var cached = Assert.Single(DatabaseUtils.Database);
+		Assert.True(cached.Flags.Has(EntryFlags.ThumbnailError));
+		Assert.Equal(0, cached.FrameCount);
+		Assert.Empty(noRetry.LastIncrementalPaths);
+		noRetry.CompleteIncrementalScan();
+
+		settings.AlwaysRetryFailedSampling = true;
+		var retry = await ScanVideos(settings);
+		Assert.Equal(1, Assert.Single(DatabaseUtils.Database).FrameCount);
+		retry.CompleteIncrementalScan();
+
+		settings.AlwaysRetryFailedSampling = false;
+		cached = Assert.Single(DatabaseUtils.Database);
+		cached.Flags.Set(EntryFlags.ThumbnailError);
+		cached.grayBytes.Clear();
+		DatabaseUtils.SaveDatabase();
+		File.SetLastWriteTimeUtc(path, cached.DateModified.AddMinutes(-2));
+		var modified = await ScanVideos(settings);
+		Assert.Equal(path, Assert.Single(modified.LastIncrementalPaths));
+		var replacement = Assert.Single(DatabaseUtils.Database);
+		Assert.False(replacement.Flags.Has(EntryFlags.ThumbnailError));
+		Assert.Equal(1, replacement.FrameCount);
+		Assert.Equal(File.GetLastWriteTimeUtc(path), replacement.DateModified);
+		modified.CompleteIncrementalScan();
+	}
+
+	[SkippableFact]
+	public async Task ParallelScan_OverlappingRootsPreserveOneChangeAndDoNotDuplicateResults() {
+		Skip.If(!ScanEngine.FFmpegExists || !ScanEngine.FFprobeExists, "FFmpeg/FFprobe are unavailable.");
+		var (settings, original, copy) = await AddCopyAfterInitialScan("included");
+		settings.IncludeList.Add(Path.GetDirectoryName(copy)!);
+		settings.MaxDegreeOfParallelism = 6;
+		for (int i = 0; i < 10; i++)
+			Directory.CreateDirectory(Path.Combine(directory, $"other-{i}"));
+		await AssertCopyComparedOnce(settings, original, copy);
+		Assert.Equal(2, DatabaseUtils.Database.Count);
 	}
 
 	[SkippableFact]

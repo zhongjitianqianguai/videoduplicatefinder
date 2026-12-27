@@ -195,23 +195,13 @@ namespace VDF.GUI.Data {
 
 			while (true) {
 				token.ThrowIfCancellationRequested();
-				token.ThrowIfCancellationRequested();
 				string[] paths = index.ReadPathBatch(after, token);
 				if (paths.Length == 0) break;
-				after = paths[^1];
-				var present = directoryEntries.FindPresent(paths, token);
-
-				ImportResultFilter.MissingPathResult result;
-				try {
-					result = ImportResultFilter.FindMissingPathsByRoot(
-						paths,
-						root => { token.ThrowIfCancellationRequested(); return Directory.Exists(root); },
-						path => { token.ThrowIfCancellationRequested(); return present.Contains(path) || FileAvailability.Probe(path) != false; });
-				}
-				catch (Exception) when (token.IsCancellationRequested) {
-					throw new OperationCanceledException(token);
-				}
+				var result = directoryEntries.CheckBatch(paths, token);
+				// Publish only complete batches, in the index's original binary
+				// order. A cancelled batch is checked again on resume.
 				token.ThrowIfCancellationRequested();
+				after = paths[^1];
 				pathsChecked += result.PathsChecked;
 				missingCount += result.MissingPaths.Count;
 				progress.ReportPathBatch(result.PathsChecked, Array.FindAll(paths, result.MissingPaths.Contains), after, pathsChecked, missingCount);
@@ -221,34 +211,53 @@ namespace VDF.GUI.Data {
 			return new WorkerResult(pathsChecked, missingCount);
 		}
 
-		// Looking up every file individually costs one metadata round trip per path on SMB.
-		// Cache only positive sightings; any potential removal still uses the strict probe.
+		// Each indexed page is independent. Never carry a positive sighting across
+		// pages or resume boundaries: a file may have moved in the meantime.
 		internal sealed class ReviewDirectoryEntries {
-			const int MaxEntries = 8192;
-			string? previousDirectory;
-			readonly HashSet<string> entries = new(PathComparer.ForCurrentPlatform);
+			readonly PauseTokenSource pause = new();
 
-			internal HashSet<string> FindPresent(string[] paths, CancellationToken token) {
-				var present = new HashSet<string>(PathComparer.ForCurrentPlatform);
-				foreach (var group in paths.GroupBy(Path.GetDirectoryName, PathComparer.ForCurrentPlatform)) {
+			internal ImportResultFilter.MissingPathResult CheckBatch(string[] paths, CancellationToken token,
+				Func<string, bool>? accessible = null, Func<string, bool?>? probe = null) {
+				token.ThrowIfCancellationRequested();
+				accessible ??= Directory.Exists;
+				var roots = ImportResultFilter.GroupPathsByRoot(paths);
+				var reachable = new List<string>(paths.Length);
+				int unavailable = 0;
+				foreach (var root in roots) {
 					token.ThrowIfCancellationRequested();
-					if (string.IsNullOrEmpty(group.Key)) continue;
-					if (!PathComparer.ForCurrentPlatform.Equals(previousDirectory, group.Key)) {
-						if (!group.Skip(3).Any()) continue;
-						previousDirectory = group.Key;
-						entries.Clear();
-						try {
-							foreach (string path in Directory.EnumerateFileSystemEntries(group.Key)) {
-								if ((entries.Count & 63) == 0) token.ThrowIfCancellationRequested();
-								entries.Add(path);
-								if (entries.Count >= MaxEntries) break;
-							}
-						}
-						catch (Exception ex) when (FileAvailability.IsUnavailableException(ex)) { }
-					}
-					foreach (string path in group)
-						if (entries.Contains(path)) present.Add(path);
+					if (accessible(root.Root)) reachable.AddRange(root.Paths);
+					else unavailable++;
 				}
+				var missing = new HashSet<string>(PathComparer.ForCurrentPlatform);
+				FindPresent(reachable.ToArray(), token, missing, probe);
+				return new(missing, reachable.Count, roots.Count, unavailable);
+			}
+
+			internal HashSet<string> FindPresent(string[] paths, CancellationToken token,
+				HashSet<string>? missing = null, Func<string, bool?>? probe = null) {
+				token.ThrowIfCancellationRequested();
+				probe ??= FileAvailability.Probe;
+				var present = new HashSet<string>(StringComparer.Ordinal);
+				var folders = paths.GroupBy(Path.GetDirectoryName, StringComparer.Ordinal).ToArray();
+				var options = new ParallelOptions {
+					CancellationToken = token, MaxDegreeOfParallelism = Math.Min(6, Environment.ProcessorCount)
+				};
+				Parallel.ForEach(folders, options, group => {
+					token.ThrowIfCancellationRequested();
+					var folder = group.Key;
+					HashSet<string>? listed = null;
+					if (group.Count() >= 4 && !string.IsNullOrEmpty(folder) && Path.IsPathFullyQualified(folder))
+						listed = FileAvailability.ReadRegularMatches(folder, group.ToHashSet(StringComparer.Ordinal), pause, token);
+					foreach (var path in group) {
+						token.ThrowIfCancellationRequested();
+						// An unlisted name, special entry or incomplete enumeration
+						// still needs the strict missing-vs-unavailable proof.
+						bool? exists = listed?.Contains(path) == true ? true : probe(path);
+						if (exists == true) { lock (present) present.Add(path); }
+						else if (exists == false && missing != null) { lock (missing) missing.Add(path); }
+					}
+				});
+				token.ThrowIfCancellationRequested();
 				return present;
 			}
 		}

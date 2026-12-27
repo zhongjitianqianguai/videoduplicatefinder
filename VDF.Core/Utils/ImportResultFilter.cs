@@ -82,6 +82,17 @@ namespace VDF.Core.Utils {
 			return new BlacklistFilterResult<T>(result, ignoredRows, retained.Count - result.Count);
 		}
 
+		internal static List<(string Root, List<string> Paths)> GroupPathsByRoot(IEnumerable<string> sourcePaths) {
+			var comparer = PathComparer.ForCurrentPlatform;
+			return sourcePaths.Where(path => !string.IsNullOrWhiteSpace(path))
+				.ToHashSet(comparer)
+				.Select(path => (Path: path, Root: GetRoot(path)))
+				.Where(item => !string.IsNullOrEmpty(item.Root))
+				.GroupBy(item => item.Root!, comparer)
+				.Select(group => (Root: group.Key, Paths: group.Select(item => item.Path).ToList()))
+				.ToList();
+		}
+
 		internal static MissingPathResult FindMissingPathsByRoot(
 			IEnumerable<string> sourcePaths,
 			Func<string, bool> rootAccessible,
@@ -92,15 +103,7 @@ namespace VDF.Core.Utils {
 			ArgumentNullException.ThrowIfNull(fileExists);
 
 			var comparer = PathComparer.ForCurrentPlatform;
-			var uniquePaths = sourcePaths
-				.Where(path => !string.IsNullOrWhiteSpace(path))
-			.ToHashSet(comparer);
-			var roots = uniquePaths
-				.Select(path => (Path: path, Root: GetRoot(path)))
-			.Where(item => !string.IsNullOrEmpty(item.Root))
-			.GroupBy(item => item.Root!, comparer)
-			.Select(group => (Root: group.Key, Paths: group.Select(item => item.Path).ToList()))
-			.ToList();
+			var roots = GroupPathsByRoot(sourcePaths);
 			var missing = new ConcurrentBag<string>();
 			int checkedPaths = 0;
 			int unavailableRoots = 0;

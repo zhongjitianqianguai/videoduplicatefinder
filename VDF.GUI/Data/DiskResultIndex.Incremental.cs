@@ -27,6 +27,7 @@ namespace VDF.GUI.Data {
 	internal sealed class DiskIncrementalPlan(HashSet<string> affectedPaths) {
 		internal HashSet<string> AffectedPaths { get; } = affectedPaths;
 		internal HashSet<Guid> ChangedGroups { get; } = [];
+		internal HashSet<Guid> ReviewGroups { get; } = [];
 		internal List<Guid> NewGroupIds { get; } = [];
 		internal Dictionary<Guid, List<DuplicateItem>> Additions { get; } = [];
 		internal long RemovedRows { get; set; }
@@ -103,7 +104,7 @@ namespace VDF.GUI.Data {
 		}
 
 		internal DiskIncrementalPlan PlanIncrementalMerge(IReadOnlyList<DuplicateItem> candidates,
-			IReadOnlyCollection<string> affectedPaths, CancellationToken token) {
+			IReadOnlyCollection<string> affectedPaths, CancellationToken token, IEnumerable<PathPair>? reviews = null) {
 			token.ThrowIfCancellationRequested();
 			var comparer = PathComparer.ForCurrentPlatform;
 			var plan = new DiskIncrementalPlan(affectedPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToHashSet(comparer));
@@ -117,10 +118,27 @@ namespace VDF.GUI.Data {
 			var paths = new Dictionary<string, int>(comparer);
 			foreach (var path in plan.AffectedPaths.Concat(groups.SelectMany(g => g.Items).Select(i => i.Path)))
 				paths.TryAdd(path, paths.Count);
+			int mergeCount = paths.Count;
+			var pairs = reviews?.ToArray() ?? [];
+			foreach (var pair in pairs) {
+				token.ThrowIfCancellationRequested();
+				paths.TryAdd(pair.First, paths.Count);
+				paths.TryAdd(pair.Second, paths.Count);
+			}
 
 			try {
 				using var cancel = token.Register(InterruptQuery);
 				PopulateDeltaOwners(paths, plan.AffectedPaths, token);
+				// Review the original memberships before removing changed paths.
+				// Review-only endpoints must never affect overlap or singleton tests.
+				if (pairs.Length != 0) {
+					MatchReviewPairs(paths, pairs, plan.ReviewGroups, token);
+					if (paths.Count > mergeCount) {
+						using var prune = DeltaCommand("DELETE FROM delta_owner WHERE pid >= $n", ("$n", SqliteType.Integer));
+						prune.Parameters[0].Value = mergeCount;
+						prune.ExecuteNonQuery();
+					}
+				}
 				string sourceCount = HasPrunedRows
 					? $"(SELECT count(*) FROM rows r WHERE r.group_id=d.gid AND ({DeltaRetention()}))"
 					: "(SELECT row_count FROM group_stats WHERE group_id=d.gid)";
@@ -236,20 +254,24 @@ namespace VDF.GUI.Data {
 				command.Parameters[0].Value = pathCount;
 				using (var read = command.ExecuteReader())
 					while (read.Read()) result.Add(new Guid(read.GetFieldValue<byte[]>(0)));
-				using var matched = DeltaCommand("""
-					SELECT a.gid FROM delta_owner a JOIN delta_owner b ON b.pid=$b AND b.gid=a.gid
-					WHERE a.pid=$a AND (a.pid<>b.pid OR a.copies>1)
-					""", ("$a", SqliteType.Integer), ("$b", SqliteType.Integer));
-				foreach (var pair in blocked) {
-					token.ThrowIfCancellationRequested();
-					matched.Parameters[0].Value = ids[pair.First];
-					matched.Parameters[1].Value = ids[pair.Second];
-					using var read = matched.ExecuteReader();
-					while (read.Read()) result.Add(new Guid(read.GetFieldValue<byte[]>(0)));
-				}
+				MatchReviewPairs(ids, blocked, result, token);
 				return result;
 			}
 			finally { ExecuteQuerySql("DROP TABLE IF EXISTS temp.delta_owner"); }
+		}
+
+		void MatchReviewPairs(Dictionary<string, int> ids, PathPair[] pairs, HashSet<Guid> result, CancellationToken token) {
+			using var matched = DeltaCommand("""
+				SELECT a.gid FROM delta_owner a JOIN delta_owner b ON b.pid=$b AND b.gid=a.gid
+				WHERE a.pid=$a AND (a.pid<>b.pid OR a.copies>1)
+				""", ("$a", SqliteType.Integer), ("$b", SqliteType.Integer));
+			foreach (var pair in pairs) {
+				token.ThrowIfCancellationRequested();
+				matched.Parameters[0].Value = ids[pair.First];
+				matched.Parameters[1].Value = ids[pair.Second];
+				using var read = matched.ExecuteReader();
+				while (read.Read()) result.Add(new Guid(read.GetFieldValue<byte[]>(0)));
+			}
 		}
 
 		internal List<(long Id, DuplicateItemVM Item)> ReadIncrementalGroup(DiskIncrementalPlan plan, Guid groupId, CancellationToken token) {

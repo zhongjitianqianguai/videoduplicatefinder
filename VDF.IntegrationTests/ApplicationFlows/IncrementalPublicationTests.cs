@@ -82,6 +82,104 @@ public sealed class IncrementalPublicationTests : IDisposable {
 	}
 
 	[Fact]
+	public void MaterializedJournalReusesVerifiedRowsAndCancellationLeavesOldCacheIntact() {
+		Create();
+		var added = Guid.NewGuid();
+		string[] expected;
+		using (var index = DiskResultIndex.OpenOrBuild(Package, Cache, "p", (rows, _) => rows, default, projectedGroups: true)) {
+			using var stage = IncrementalStageFiles.Create(Package, default);
+			DiskResultIndex.WriteGroupPatch(stage.PackagePath, [(a, Array.Empty<DuplicateItemVM>()),
+				(null, new[] { Row(added, "added"), Row(added, "selected", true) })], null, default);
+			index.CommitGroupPatch(Package, ResultPackageRevision.Read(Package), stage.PackagePath, "p", publish => publish(), default);
+		}
+		using (var old = DiskResultIndex.OpenExistingForWorker(Package, Cache, "p")) expected = Read(old);
+		var full = Path.Combine(directory, "full.zip");
+		using (var log = ResultDeltaLog.Open(Package))
+			ResultDeltaReplay.Materialize(Package, log, full, default);
+		ResultPackageRevision.Read(Package).CommitReview(full, Package);
+		using var stop = new CancellationTokenSource();
+		Assert.ThrowsAny<OperationCanceledException>(() => DiskResultIndex.OpenOrBuild(Package, Cache, "p",
+			(_, _) => throw new InvalidOperationException(), stop.Token, _ => stop.Cancel(), projectedGroups: true));
+		using (var restored = DiskResultIndex.OpenOrBuild(Package, Cache, "p",
+			(_, _) => throw new InvalidOperationException("Unnecessary rebuild"), default, projectedGroups: true))
+			Assert.Equal(expected, Read(restored));
+		using var hot = DiskResultIndex.OpenExistingForWorker(Package, Cache, "p");
+		Assert.Equal(expected, Read(hot));
+	}
+
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public void MaterializedIndexRejectsDifferentPolicyOrSameSizeChangedRow(bool changePolicy) {
+		Create();
+		using (var index = DiskResultIndex.OpenOrBuild(Package, Cache, "p", (rows, _) => rows, default, projectedGroups: true)) {
+			using var stage = IncrementalStageFiles.Create(Package, default);
+			DiskResultIndex.WriteGroupPatch(stage.PackagePath, [(a, Array.Empty<DuplicateItemVM>())], null, default);
+			index.CommitGroupPatch(Package, ResultPackageRevision.Read(Package), stage.PackagePath, "p", publish => publish(), default);
+		}
+		var full = Path.Combine(directory, "full.zip");
+		using (var log = ResultDeltaLog.Open(Package))
+			ResultDeltaReplay.Materialize(Package, log, full, default);
+		if (!changePolicy) {
+			using var archive = ZipFile.Open(full, ZipArchiveMode.Update);
+			var scan = archive.GetEntry("scan.json")!;
+			string original;
+			using (var input = new StreamReader(scan.Open())) original = input.ReadToEnd();
+			string altered = original.Replace("\"Path\":\"C\"", "\"Path\":\"X\"");
+			Assert.NotEqual(original, altered);
+			scan.Delete();
+			using var output = archive.CreateEntry("scan.json", CompressionLevel.NoCompression).Open();
+			output.Write(System.Text.Encoding.UTF8.GetBytes(altered));
+		}
+		ResultPackageRevision.Read(Package).CommitReview(full, Package);
+		int built = 0;
+		using var reloaded = DiskResultIndex.OpenOrBuild(Package, Cache, changePolicy ? "new" : "p",
+			(rows, _) => { built++; return rows; }, default, projectedGroups: true);
+		Assert.True(built > 0);
+		Assert.Equal([changePolicy ? "C" : "X", "D*", "E", "F"], Read(reloaded));
+	}
+
+	[Fact]
+	public void CombinedLookupPublishes107GroupsAndReplaysIdenticalSelectionsWithoutRewritingBase() {
+		var kept = new[] { Row(a, "keep-first", true), Row(a, "keep-second") };
+		var removed = Enumerable.Range(0, 84).SelectMany(i => {
+			var id = Guid.NewGuid();
+			return new[] { Row(id, $"drop-{i}"), Row(id, $"partner-{i}") };
+		}).ToArray();
+		using (var zip = ZipFile.Open(Package, ZipArchiveMode.Create))
+		using (var stream = zip.CreateEntry("scan.json", CompressionLevel.NoCompression).Open())
+			JsonSerializer.Serialize(stream, new ScanResultsEnvelope { Items = [.. kept, .. removed] },
+				GuiJsonFieldsContext.Default.ScanResultsEnvelope);
+		var baseline = File.ReadAllBytes(Package);
+		var fresh = Enumerable.Range(0, 23).SelectMany(i => {
+			var id = Guid.NewGuid();
+			return Enumerable.Range(0, i == 0 ? 4 : i == 1 ? 3 : 2)
+				.Select(j => Row(id, $"fresh-{i}-{j}").ItemInfo);
+		}).ToList();
+		var changed = fresh.Select(x => x.Path).Concat(removed.Select(x => x.ItemInfo.Path)).ToArray();
+		using var index = DiskResultIndex.OpenOrBuild(Package, Cache, "p", (rows, _) => rows, default, projectedGroups: true);
+		var plan = index.PlanIncrementalMerge(fresh, changed, default, [new PathPair("drop-0", "partner-0")]);
+		Assert.Equal(49, plan.AddedRows);
+		Assert.Equal(168, plan.RemovedRows);
+		Assert.Equal(107, plan.ChangedGroups.Count);
+		Assert.Equal(23, plan.NewGroupIds.Count);
+		Assert.Equal(removed[0].ItemInfo.GroupId, Assert.Single(plan.ReviewGroups));
+		using var stage = IncrementalStageFiles.Create(Package, default);
+		var groups = plan.ChangedGroups.Except(plan.NewGroupIds).Concat(plan.NewGroupIds);
+		DiskResultIndex.WriteGroupPatch(stage.PackagePath, groups.Select(id =>
+			(plan.NewGroupIds.Contains(id) ? (Guid?)null : id, index.ReadIncrementalGroup(plan, id, default)
+				.Select(entry => entry.Item))), null, default);
+		index.CommitGroupPatch(Package, ResultPackageRevision.Read(Package), stage.PackagePath, "p", publish => publish(), default);
+		Assert.Equal(baseline, File.ReadAllBytes(Package));
+		using var hot = DiskResultIndex.OpenExistingForWorker(Package, Cache, "p");
+		using var cold = DiskResultIndex.OpenOrBuild(Package, Cache + ".rebuilt", "p", (rows, _) => rows, default);
+		Assert.Equal(51, hot.Totals.Rows);
+		Assert.Equal(24, hot.Totals.Groups);
+		Assert.Equal(Read(hot), Read(cold));
+		Assert.Equal(new[] { "keep-first*", "keep-second" }.Concat(fresh.Select(x => x.Path)).Order(), Read(cold).Order());
+	}
+
+	[Fact]
 	public void SubgroupProjectionAndFullyExcludedGroupsSurviveLossOfIndex() {
 		Create();
 		var replacement = Guid.NewGuid();

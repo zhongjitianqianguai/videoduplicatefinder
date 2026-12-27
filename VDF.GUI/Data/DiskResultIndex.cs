@@ -203,6 +203,12 @@ namespace VDF.GUI.Data {
 
 				string actualPath = indexFullPath;
 				var cached = FindMatchingCache(ref actualPath, policyKey, identity, readOnly: false);
+				if (cached == null && projectedGroups && identity.Generation == 0 && dataOffset >= 0 &&
+					File.Exists(indexFullPath) && CanReplaceCache(indexFullPath) &&
+					TryRestoreMaterializedIndex(packageFullPath, indexFullPath, scanEntry, identity, policyKey, token, progress)) {
+					actualPath = indexFullPath;
+					cached = TryOpenCache(indexFullPath, policyKey, identity, false);
+				}
 				if (cached == null && extension != null && File.Exists(indexFullPath) && CanReplaceCache(indexFullPath)) {
 					actualPath = indexFullPath;
 					cached = TryExtendExclusions(indexFullPath, identity, policyKey, extension, token);

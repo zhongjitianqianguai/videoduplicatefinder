@@ -16,22 +16,102 @@
 
 using System.Security;
 using System.Linq;
+using System.IO.Enumeration;
 
 namespace VDF.Core.Utils {
 	internal static class FileAvailability {
+		// A comparison gets its own post-sampling view. Only a positive exact
+		// match from a regular file can replace a path probe. Never infer absence
+		// from a directory listing, even when enumeration completed successfully.
+		internal static HashSet<string>? ReadComparisonDirectory(string folder, List<FileEntry> group,
+			PauseTokenSource pause, CancellationToken token, Func<string, IEnumerable<string?>>? enumerate = null) {
+			token.ThrowIfCancellationRequested();
+			if (string.IsNullOrEmpty(folder) || !Path.IsPathFullyQualified(folder)) return null;
+			var remaining = new HashSet<string>(StringComparer.Ordinal);
+			for (int i = 0; i < group.Count; i++) {
+				if ((i & 255) == 0) {
+					token.ThrowIfCancellationRequested();
+					pause.WaitWhilePaused(token);
+				}
+				var row = group[i];
+				if (!row.Flags.Any(EntryFlags.ReparsePoint | EntryFlags.MissingAtLastScan))
+					remaining.Add(row.Path);
+			}
+			return ReadRegularMatches(folder, remaining, pause, token, enumerate);
+		}
+
+		// The caller supplies a disposable set of exact spellings. On a failed
+		// enumeration discard the entire result, including any partial matches.
+		internal static HashSet<string>? ReadRegularMatches(string folder, HashSet<string> remaining, PauseTokenSource pause,
+			CancellationToken token, Func<string, IEnumerable<string?>>? enumerate = null) {
+			if (remaining.Count < 4) return null;
+			var present = new HashSet<string>(StringComparer.Ordinal);
+			try {
+				var listing = (enumerate ?? EnumerateRegularFiles)(folder);
+				// Don't walk an enormous unrelated folder for a handful of old paths.
+				long limit = Math.Max(4096, (long)remaining.Count * 8);
+				foreach (var path in listing) {
+					token.ThrowIfCancellationRequested();
+					pause.WaitWhilePaused(token);
+					if (path != null && remaining.TryGetValue(path, out var original)) {
+						present.Add(original);
+						remaining.Remove(original);
+					}
+					if (remaining.Count == 0 || --limit == 0) break;
+				}
+				return present;
+			}
+			catch (Exception ex) when (IsUnavailableException(ex)) { return null; }
+		}
+
+		static IEnumerable<string?> EnumerateRegularFiles(string folder) {
+			const FileAttributes special = FileAttributes.Directory | FileAttributes.ReparsePoint |
+				FileAttributes.Offline | FileAttributes.Device;
+			return new FileSystemEnumerable<string?>(folder,
+				(ref FileSystemEntry e) => (e.Attributes & special) == 0 ? e.ToFullPath() : null,
+				new EnumerationOptions { IgnoreInaccessible = false, AttributesToSkip = 0, BufferSize = 64 * 1024 });
+		}
+
 		internal static bool? Probe(string fullPath) => Probe(fullPath, null);
+
+		// Scan exclusions can leave many existing files (e.g. generated frames)
+		// out of the discovery pass. Only resolve positive, exact matches here.
+		// All other paths still go through the full missing/unknown proof below.
+		internal static Dictionary<string, bool?> ProbeRemovals(HashSet<string> paths, int parallelism,
+			PauseTokenSource pause, CancellationToken token, out int confirmed) {
+			confirmed = 0;
+			if (!OperatingSystem.IsWindows() || paths.Count < 4) return ProbeBatch(paths, token);
+			var folders = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+			foreach (var path in paths) {
+				token.ThrowIfCancellationRequested();
+				if (Path.GetDirectoryName(path) is not { Length: > 0 } folder || !Path.IsPathFullyQualified(folder)) continue;
+				if (!folders.TryGetValue(folder, out var names)) folders[folder] = names = new(StringComparer.Ordinal);
+				names.Add(path);
+			}
+			var found = new HashSet<string>(StringComparer.Ordinal);
+			Parallel.ForEach(folders, new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = token }, pair => {
+				pause.WaitWhilePaused(token);
+				var present = ReadRegularMatches(pair.Key, pair.Value, pause, token);
+				if (present != null) lock (found) found.UnionWith(present);
+			});
+			confirmed = found.Count;
+			var results = ProbeBatch(paths.Where(path => !found.Contains(path)), token, pause: pause);
+			foreach (var path in found) results[path] = true;
+			return results;
+		}
 
 		// Keep only requested names. Even when the directory contains millions
 		// of entries it is scanned at most once per batch. Never commit partial
 		// listings or infer absence from an inaccessible parent.
 		internal static Dictionary<string, bool?> ProbeBatch(IEnumerable<string> paths, CancellationToken token,
-			Func<string, IEnumerable<string>>? enumerate = null) {
+			Func<string, IEnumerable<string>>? enumerate = null, PauseTokenSource? pause = null) {
 			enumerate ??= Directory.EnumerateFileSystemEntries;
 			var comparer = PathComparer.ForCurrentPlatform;
 			var results = new Dictionary<string, bool?>(comparer);
 			var pending = new Dictionary<string, List<(string Path, string Child)>>(comparer);
 			foreach (string path in paths) {
 				token.ThrowIfCancellationRequested();
+				pause?.WaitWhilePaused(token);
 				if (!results.TryAdd(path, null)) continue;
 				try {
 					_ = File.GetAttributes(path);
@@ -63,6 +143,7 @@ namespace VDF.Core.Utils {
 				try {
 					foreach (var item in enumerate(directory)) {
 						token.ThrowIfCancellationRequested();
+						pause?.WaitWhilePaused(token);
 						absent.Remove(item);
 					}
 				}

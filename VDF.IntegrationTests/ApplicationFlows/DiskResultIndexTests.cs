@@ -277,6 +277,78 @@ public sealed class DiskResultIndexTests : IDisposable {
 	}
 
 	[Fact]
+	public void StartupPaths_UsesFreshSightingsAndStillProbesEveryMissingEntry() {
+		Directory.CreateDirectory(directory);
+		var files = Enumerable.Range(0, 10).Select(i => Path.Combine(directory, $"图像-{i}.png")).ToArray();
+		foreach (var file in files) File.WriteAllText(file, "ok");
+		var worker = new ResultWorkerHost.ReviewDirectoryEntries();
+		int probes = 0;
+		bool? Probe(string path) {
+			Interlocked.Increment(ref probes);
+			return VDF.Core.Utils.FileAvailability.Probe(path);
+		}
+		var first = worker.CheckBatch(files, default, probe: Probe);
+		Assert.Equal(10, first.PathsChecked);
+		Assert.Empty(first.MissingPaths);
+		Assert.Equal(0, probes);
+		File.Move(files[4], files[4] + ".moved");
+		File.Delete(files[6]);
+		var changed = worker.CheckBatch([.. files, files[4], "", "  "], default, probe: Probe);
+		Assert.Equal(10, changed.PathsChecked);
+		Assert.True(changed.MissingPaths.SetEquals([files[4], files[6]]));
+		Assert.Equal(2, probes);
+		File.Move(files[4] + ".moved", files[4]);
+		Assert.Equal(files[6], Assert.Single(worker.CheckBatch(files, default).MissingPaths));
+	}
+
+	[Fact]
+	public void StartupPaths_PreservesUnavailablePathsAndSkipsDisconnectedRoots() {
+		var worker = new ResultWorkerHost.ReviewDirectoryEntries();
+		var files = Enumerable.Range(0, 17).Select(i => Path.Combine(directory, i.ToString(), "a.png")).ToArray();
+		var offline = worker.CheckBatch(files, default, _ => false, _ => throw new InvalidOperationException());
+		Assert.Empty(offline.MissingPaths);
+		Assert.Equal(1, offline.UnavailableRoots);
+		Assert.Equal(0, offline.PathsChecked);
+		bool? Probe(string path) => path == files[2] ? false : path == files[3] ? true : null;
+		var mixed = worker.CheckBatch(files, default, _ => true, Probe);
+		Assert.Equal(17, mixed.PathsChecked);
+		Assert.Equal(files[2], Assert.Single(mixed.MissingPaths));
+		Assert.Equal(0, mixed.UnavailableRoots);
+	}
+
+	[Fact]
+	public void StartupPaths_CancelAndResumeAtLastCompletePageMatchesSequentialProbe() {
+		Directory.CreateDirectory(directory);
+		var files = Enumerable.Range(0, 531).Select(i => Path.Combine(directory, (i % 27).ToString(), $"{i}.png")).ToArray();
+		foreach (var file in files.Where((_, i) => i % 11 != 0)) {
+			Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+			File.WriteAllText(file, "ok");
+		}
+		string package = Path.Combine(directory, "pages.scanresults");
+		var id = Guid.NewGuid();
+		WritePackage(package, files.Concat(files.Take(50)).Select(path => Row(path, id, 6, true, false)).ToArray());
+		using var index = DiskResultIndex.OpenOrBuild(package, package + ".sqlite", "test", (rows, _) => rows, default);
+		var worker = new ResultWorkerHost.ReviewDirectoryEntries();
+		var first = index.ReadPathBatch(null, default);
+		Assert.Equal(256, first.Length);
+		var result = worker.CheckBatch(first, default);
+		var second = index.ReadPathBatch(first[^1], default);
+		using var stop = new CancellationTokenSource();
+		Assert.ThrowsAny<OperationCanceledException>(() => worker.CheckBatch(second, stop.Token,
+			probe: _ => { stop.Cancel(); return null; }));
+		var resumed = index.ReadPathBatch(first[^1], default);
+		Assert.Equal(second, resumed);
+		var third = index.ReadPathBatch(resumed[^1], default);
+		Assert.Empty(index.ReadPathBatch(third[^1], default));
+		Assert.Equal(files.Length, first.Concat(resumed).Concat(third).Distinct().Count());
+		var remaining = worker.CheckBatch(resumed, default);
+		var last = worker.CheckBatch(third, default);
+		var actual = result.MissingPaths.Concat(remaining.MissingPaths).Concat(last.MissingPaths).Order().ToArray();
+		Assert.Equal(files.Where(path => VDF.Core.Utils.FileAvailability.Probe(path) == false).Order(), actual);
+		Assert.Equal(files.Length, result.PathsChecked + remaining.PathsChecked + last.PathsChecked);
+	}
+
+	[Fact]
 	public void WorkerCanPublishAnArchivePreviewBeforeIndexing() {
 		Directory.CreateDirectory(directory);
 		var group = Guid.NewGuid();

@@ -186,8 +186,12 @@ internal static class IsoBmffMetadata {
 				if (duration == 0) duration = tracks.Max(t => t.Seconds);
 			}
 			Require(duration > 0 && duration < TimeSpan.MaxValue.TotalSeconds && RandomAccess.GetLength(handle) == length);
+			if (duration < 1 && !fragmented) {
+				var video = tracks.Where(t => t.Stream.CodecType == "video").MaxBy(t => (long)t.Stream.Width * t.Stream.Height)!;
+				if (video.Seconds > 0) duration = Math.Min(duration, video.Seconds);
+			}
 			return new MediaInfo {
-				Duration = TimeSpan.FromSeconds(Math.Truncate(duration)),
+				Duration = MediaInfo.ScanDuration(TimeSpan.FromSeconds(duration)),
 				Streams = tracks.Select(t => t.Stream).ToArray()
 			};
 		}

@@ -119,6 +119,79 @@ public sealed class ScanEfficiencyTests : IDisposable {
 	}
 
 	[Fact]
+	public void ParallelDiscoveryPreservesBreadthFirstOrderAndMetadataAcrossFilters() {
+		for (int i = 0; i < 15; i++) {
+			var parent = root.CreateSubdirectory(i == 4 ? ".hidden" : $"folder-{i}");
+			foreach (var child in new[] { parent, parent.CreateSubdirectory("nested"), parent.CreateSubdirectory("omit-this") })
+				foreach (string name in new[] { "test.MP4", "测试.jpg", "skip.txt", "test_frames.mp4" })
+					File.WriteAllText(Path.Combine(child.FullName, name), child.Name + name);
+		}
+		var excluded = new List<string> { "omit-*", Path.Combine(root.FullName, "folder-10") };
+		foreach (bool images in new[] { false, true })
+		foreach (bool generated in new[] { false, true }) {
+			var serial = FileUtils.EnumerateFilesRecursive(root.FullName, false, false, true, images, excluded, default, generated)
+				.Select(file => (file.FullName, file.Length, file.CreationTimeUtc, file.LastWriteTimeUtc, file.Attributes)).ToArray();
+			Assert.Equal(28 * (1 + (images ? 1 : 0) + (generated ? 0 : 1)), serial.Length);
+			foreach (int workers in new[] { 2, 6 }) {
+				var actual = FileUtils.EnumerateFilesRecursive(root.FullName, false, false, true, images, excluded, default,
+					generated, directoryParallelism: workers).Select(file =>
+					(file.FullName, file.Length, file.CreationTimeUtc, file.LastWriteTimeUtc, file.Attributes)).ToArray();
+				Assert.Equal(serial, actual);
+			}
+		}
+		Assert.Empty(FileUtils.EnumerateFilesRecursive(root.FullName, false, false, false, true, [], default, directoryParallelism: 6));
+	}
+
+	[Fact]
+	public void ParallelDiscoveryRechecksPrefetchedFoldersAndStopsOnCancellation() {
+		for (int i = 0; i < 10; i++) {
+			var folder = root.CreateSubdirectory($"part-{i}");
+			File.WriteAllText(Path.Combine(folder.FullName, "item.mp4"), "content");
+			File.WriteAllText(Path.Combine(folder.CreateSubdirectory("child").FullName, "item.mp4"), "content");
+		}
+		var serial = FileUtils.EnumerateFilesRecursive(root.FullName, false, false, true, false, [], default).ToList();
+		var engine = new ScanEngine();
+		var result = new List<string>();
+		foreach (var file in FileUtils.EnumerateFilesRecursive(root.FullName, false, false, true, false, [], default,
+			newlyExcluded: folder => engine.LiveBlacklist?.Matches(folder) == true, directoryParallelism: 6)) {
+			result.Add(file.FullName);
+			engine.LiveBlacklist ??= new([serial[1].DirectoryName!]);
+		}
+		Assert.Equal(serial.Where(f => !engine.LiveBlacklist!.MatchesFile(f.FullName)).Select(f => f.FullName), result);
+		using var cancel = new CancellationTokenSource();
+		using var walk = FileUtils.EnumerateFilesRecursive(root.FullName, false, false, true, false, [], cancel.Token,
+			directoryParallelism: 6).GetEnumerator();
+		Assert.True(walk.MoveNext());
+		cancel.Cancel();
+		Assert.False(walk.MoveNext());
+	}
+
+	[Theory]
+	[InlineData(1)]
+	[InlineData(6)]
+	public void BatchedRemovalChecksMatchOriginalProbeAndPreserveUnknownPaths(int workers) {
+		var paths = new HashSet<string>(PathComparer.ForCurrentPlatform);
+		for (int i = 0; i < 8; i++) {
+			var dir = root.CreateSubdirectory($"group-{i}");
+			for (int j = 0; j < 20; j++) {
+				var path = Path.Combine(dir.FullName, $"{j}_frames.mp4");
+				if (j != 5) File.WriteAllText(path, "");
+				paths.Add(path);
+			}
+			paths.Add(Path.Combine(dir.FullName, "missing", "nested", "absent.mp4"));
+			paths.Add(dir.CreateSubdirectory("dir.mp4").FullName);
+		}
+		var expected = FileAvailability.ProbeBatch(paths, default);
+		var actual = FileAvailability.ProbeRemovals(paths, workers, new(), default, out int confirmed);
+		Assert.Equal(OperatingSystem.IsWindows() ? 152 : 0, confirmed);
+		Assert.Equal(expected.Count, actual.Count);
+		foreach (var pair in expected) Assert.Equal(pair.Value, actual[pair.Key]);
+		Assert.Equal(16, actual.Values.Count(v => v == false));
+		Assert.ThrowsAny<OperationCanceledException>(() =>
+			FileAvailability.ProbeRemovals(paths, workers, new(), new CancellationToken(true), out _));
+	}
+
+	[Fact]
 	public void MissingBatch_EnumeratesLargeParentOnce_AndPreservesUnknownOrReappeared() {
 		var paths = Enumerable.Range(0, 100).Select(i => Path.Combine(root.FullName, $"missing{i}.mp4")).ToArray();
 		int scans = 0;

@@ -76,6 +76,12 @@ public static class TestVideoGenerator {
 			$"-y -f lavfi -i testsrc2=duration=2:size=320x240:rate=25 " +
 			$"-c:v libx264 -preset ultrafast -crf 23 -pix_fmt yuv420p \"{outputPath}\"");
 
+	public static bool GenerateShortVideo(string ffmpegPath, string outputPath, int frames, bool audioTail = false) =>
+		RunFfmpeg(ffmpegPath,
+			$"-y -f lavfi -i testsrc2=size=160x120:rate=15,trim=end_frame={frames} " +
+			(audioTail ? "-f lavfi -i sine=duration=0.4 -c:a aac " : "") +
+			$"-c:v mpeg4 -threads 1 \"{outputPath}\"");
+
 	/// <summary>
 	/// 2s 320x240 HEVC 10-bit yuv420p10le with a deterministic test pattern.
 	/// </summary>

@@ -183,12 +183,16 @@ namespace VDF.Core {
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public double GetGrayBytesIndex(float position) => mediaInfo!.Duration.TotalSeconds * position;
+		public double GetGrayBytesIndex(float position) => GetGrayBytesIndex(position, null);
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public double GetGrayBytesIndex(float position, double? maxSamplingDurationSeconds) {
 			double durationSeconds = mediaInfo!.Duration.TotalSeconds;
 			if (maxSamplingDurationSeconds.HasValue && maxSamplingDurationSeconds.Value > 0d && durationSeconds > maxSamplingDurationSeconds.Value)
 				durationSeconds = maxSamplingDurationSeconds.Value;
+			if (mediaInfo.Duration.TotalSeconds is > 0 and < 1) {
+				var video = mediaInfo.Streams?.Where(s => s.CodecType == "video").MaxBy(s => (long)s.Width * s.Height);
+				return MediaInfo.SampleSeconds(durationSeconds, position, video?.FrameRate ?? 0);
+			}
 			return durationSeconds * position;
 		}
 		public override bool Equals(object? obj) =>

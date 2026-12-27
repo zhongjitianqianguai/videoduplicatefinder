@@ -32,6 +32,8 @@ namespace VDF.Core {
 		ReparsePointChecked = 512,   // ReparsePoint has been populated; entries from older databases lack it
 		InvalidMediaContent = 1024,  // FFprobe identified invalid media data for this file identity
 		ProbeComparisonPending = 2048, // A recovered probe was saved before its incremental comparison was journaled
+		MissingAtLastScan = 4096, // Recompare a restored file even when its cached identity is unchanged
+		ZeroDurationVerified = 8192, // Probed with subsecond precision and still has no duration
 
 		AllErrors = ThumbnailError | MetadataError | TooDark | InvalidMediaContent
 	}

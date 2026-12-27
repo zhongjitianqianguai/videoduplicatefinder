@@ -890,7 +890,8 @@ namespace VDF.Core.FFTools {
 			double maxSamplingDurationSeconds,
 			bool extendedLogging,
 			Action<int>? onSampleComplete = null,
-			CancellationToken cancellationToken = default) {
+			CancellationToken cancellationToken = default,
+			Action<int>? onShortBatch = null) {
 			cancellationToken.ThrowIfCancellationRequested();
 			// Count missing up front to skip FFmpeg entirely when every requested position
 			// is already cached. TooDark is evaluated against every requested cached frame.
@@ -908,6 +909,30 @@ namespace VDF.Core.FFTools {
 				videoFile, positions, maxSamplingDurationSeconds,
 				onSampleComplete, cancellationToken)) {
 				return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
+			}
+
+			if (missingPositions >= 2 && CanBatchShortVideo(videoFile.Path, videoFile.mediaInfo)) {
+				var indices = new List<double>(Math.Min(missingPositions, 6));
+				foreach (var sample in positions) {
+					double index = videoFile.GetGrayBytesIndex(sample, maxSamplingDurationSeconds);
+					if (IsGrayBytesPositionCached(videoFile, index) || indices.Contains(index)) continue;
+					indices.Add(index);
+					if (indices.Count > 5) break;
+				}
+				if (indices.Count is >= 2 and <= 5) {
+					var frames = TryShortGrayBatch(videoFile.Path, indices.ConvertAll(TimeSpan.FromSeconds), cancellationToken);
+					onShortBatch?.Invoke(frames?.Length ?? 0);
+					if (frames != null) {
+						cancellationToken.ThrowIfCancellationRequested();
+						for (int i = 0; i < indices.Count; i++)
+							PublishGrayBytesAndPHash(videoFile, indices[i], frames[i]);
+						for (int i = 0; i < positions.Count; i++) {
+							cancellationToken.ThrowIfCancellationRequested();
+							onSampleComplete?.Invoke(i + 1);
+						}
+						return !UpdateTooDarkFlag(videoFile, positions, maxSamplingDurationSeconds);
+					}
+				}
 			}
 
 			if (missingPositions is >= 2 and <= 5 && !ShouldUseNativeBinding &&

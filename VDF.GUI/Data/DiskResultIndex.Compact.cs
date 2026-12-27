@@ -15,9 +15,11 @@
 //
 
 using System.IO.Compression;
+using System.IO.Hashing;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
+using Microsoft.Data.Sqlite;
 using VDF.Core;
 using VDF.Core.Utils;
 
@@ -25,6 +27,116 @@ namespace VDF.GUI.Data {
 	internal sealed partial class DiskResultIndex {
 		// Relative to scan.json. Keep the envelope, unknown fields and retained rows byte-for-byte.
 		readonly record struct Cut(long Start, long End, long Total);
+
+		// A previous exit may already have folded the journal into scan.json.
+		// Only accept the exact envelope emitted by ResultDeltaReplay.Materialize.
+		// Rows stored inside SQLite stay embedded. For source references, verify
+		// every original CRC and group before moving any offsets in a private copy.
+		static bool TryRestoreMaterializedIndex(string package, string cache, ZipArchiveEntry scan, SourceIdentity identity,
+			string policy, CancellationToken token, Action<long>? progress) {
+			string temp = cache + ".tmp-" + Guid.NewGuid().ToString("N");
+			try {
+				using var pressure = new IndexBuildPressure(cache);
+				long count = 0;
+				long references = 0;
+				var ranges = new List<(long First, long Shift)>();
+				using (var db = OpenConnection(cache, create: false, readOnly: true)) {
+					// Keep the validation and SQLite backup on the same snapshot.
+					ExecutePragma(db, "BEGIN DEFERRED;");
+					var old = ReadDeltaBase(db);
+					if (old.Generation == 0 || old.Policy != policy || old.References < 0) return false;
+					using var input = new BufferedStream(scan.Open(), 256 * 1024);
+					var crc = new Crc32();
+					long position = 0;
+					bool Match(ReadOnlySpan<byte> expected) {
+						Span<byte> data = stackalloc byte[expected.Length];
+						input.ReadExactly(data);
+						crc.Append(data);
+						position += data.Length;
+						return data.SequenceEqual(expected);
+					}
+					if (!Match("{\"items\":["u8)) return false;
+					using var query = db.CreateCommand();
+					query.CommandText = "SELECT id,group_id,source_offset,source_length,source_crc,payload FROM rows ORDER BY id";
+					using var read = query.ExecuteReader();
+					var buffer = new byte[65536];
+					while (read.Read()) {
+						token.ThrowIfCancellationRequested();
+						if ((count & 8191) == 0) {
+							pressure.YieldToDiskUsers(token);
+							progress?.Invoke(count);
+						}
+						if (count++ != 0 && !Match(","u8)) return false;
+						byte[]? embedded = read.IsDBNull(5) ? null : read.GetFieldValue<byte[]>(5);
+						long length = embedded?.LongLength ?? read.GetInt64(3);
+						if (length <= 0 || length > identity.EntryLength - position || length > 16 * 1024 * 1024) return false;
+						if (buffer.Length < length) buffer = new byte[(int)length];
+						var row = buffer.AsSpan(0, (int)length);
+						input.ReadExactly(row);
+						crc.Append(row);
+						if (embedded != null) {
+							if (!row.SequenceEqual(embedded) || !read.IsDBNull(2)) return false;
+						}
+						else {
+							if (Crc32.HashToUInt32(row) != unchecked((uint)read.GetInt64(4))) return false;
+							long shift = checked(identity.EntryDataOffset + position - read.GetInt64(2));
+							if (ranges.Count == 0 || ranges[^1].Shift != shift) {
+								if (ranges.Count >= 65536) return false;
+								ranges.Add((read.GetInt64(0), shift));
+							}
+							references++;
+						}
+						if (ResultDeltaReplay.Group(row) != new Guid(read.GetFieldValue<byte[]>(1))) return false;
+						position += length;
+					}
+					read.Close();
+					if (!Match("],\"version\":1}"u8) || position != identity.EntryLength || input.ReadByte() != -1 ||
+						crc.GetCurrentHashAsUInt32() != identity.EntryCrc || references != old.References ||
+						count != ReadTotals(db).Rows) return false;
+					token.ThrowIfCancellationRequested();
+					using var copy = OpenConnection(temp, create: true);
+					db.BackupDatabase(copy);
+					ExecutePragma(db, "ROLLBACK;");
+				}
+				using (var copy = OpenConnection(temp, create: false)) {
+					using var cancel = token.Register(() => SQLitePCL.raw.sqlite3_interrupt(copy.Handle!));
+					ExecutePragma(copy, "PRAGMA journal_mode=DELETE;");
+					using var tx = copy.BeginTransaction();
+					using var move = copy.CreateCommand();
+					move.Transaction = tx;
+					move.CommandText = "UPDATE rows SET source_offset=source_offset+$shift WHERE id BETWEEN $lo AND $hi AND source_offset IS NOT NULL";
+					var delta = move.Parameters.Add("$shift", SqliteType.Integer);
+					var lo = move.Parameters.Add("$lo", SqliteType.Integer);
+					var hi = move.Parameters.Add("$hi", SqliteType.Integer);
+					for (int i = 0; i < ranges.Count; i++) {
+						token.ThrowIfCancellationRequested();
+						if (ranges[i].Shift == 0) continue;
+						delta.Value = ranges[i].Shift;
+						lo.Value = ranges[i].First;
+						hi.Value = i + 1 == ranges.Count ? long.MaxValue : ranges[i + 1].First - 1;
+						move.ExecuteNonQuery();
+					}
+					Execute(copy, tx, "UPDATE store_meta SET delta_generation=0");
+					UpdateSavedSourceIdentity(copy, tx, identity.EntryLength, identity.EntryCrc, identity.FileLength,
+						identity.FileMtimeTicks, identity.EntryDataOffset, references, true);
+					token.ThrowIfCancellationRequested();
+					tx.Commit();
+				}
+				var current = ResultPackageRevision.Read(package);
+				if (current.Generation != 0 || current.Bytes != identity.FileLength || current.ModifiedUtc != identity.FileMtimeTicks ||
+					current.ScanBytes != identity.EntryLength || current.ScanCrc != identity.EntryCrc || !CanReplaceCache(cache)) return false;
+				token.ThrowIfCancellationRequested();
+				PromoteOwnedBuild(temp, cache);
+				Logger.Instance.TryInfo($"Restored materialized result index: {count:N0} verified rows, {ranges.Count:N0} offset ranges.");
+				return true;
+			}
+			catch (Exception ex) when (IsCacheReadError(ex) || ex is IOException or InvalidDataException or JsonException or OverflowException or ArgumentException) {
+				token.ThrowIfCancellationRequested();
+				Logger.Instance.TryInfo($"Result index verification unavailable ({ex.GetType().Name}), rebuilding.");
+				return false;
+			}
+			finally { DeleteOwnedBuildFiles(temp); }
+		}
 
 		static (string Path, string? Key) CleanupFields(byte[] row) {
 			var json = new Utf8JsonReader(row);
@@ -50,23 +162,31 @@ namespace VDF.GUI.Data {
 		}
 
 		internal static (long Removed, int Previews) CompactBackup(string package, DirectoryExtension policy, CancellationToken token,
-			Action<long>? checkCapacity = null) {
+			Action<long>? checkCapacity = null, Action<int, long>? deferSmallPreviewCleanup = null) {
 			if (!File.Exists(package)) return default;
 			var filter = new ScanEngine.LiveExclusions(policy.Rules);
 			var revision = ResultPackageRevision.Read(package);
+			// Exit maintenance can batch orphan collection across generations.
+			// A real excluded row always takes priority, as does explicit compaction.
+			bool Defer(int count, long bytes) {
+				if (deferSmallPreviewCleanup == null || revision.Bytes < 64L * 1024 * 1024 ||
+					bytes >= Math.Min(revision.Bytes / 100, 64L * 1024 * 1024)) return false;
+				deferSmallPreviewCleanup(count, bytes);
+				return true;
+			}
 			if (revision.Generation == 0) {
-				checkCapacity?.Invoke(0);
-				return CompactSnapshot(package, package, policy, filter, revision, token);
+				return CompactSnapshot(package, package, policy, filter, revision, token, Defer, checkCapacity);
 			}
 			// A generation change alone is not a reason to rewrite a large archive.
 			// Check logical rows, not stale rows superseded by later replacements.
 			using var snapshot = ResultDeltaLog.Open(package);
 			if (snapshot.Generation != revision.Generation) throw new IOException("Result generation changed before cleanup.");
-			var unused = new HashSet<string>(StringComparer.Ordinal);
+			var unused = new Dictionary<string, long>(StringComparer.Ordinal);
 			long uncompressed = 0;
 			void Collect(ZipArchive zip) {
 				foreach (var entry in zip.Entries) uncompressed = checked(uncompressed + entry.Length);
-				DeltaPreviews.ReadIndex(zip, (key, _, _) => unused.Add(key), token);
+				DeltaPreviews.ReadIndex(zip, (key, _, length) =>
+					unused[key] = checked(unused.GetValueOrDefault(key) + length), token);
 			}
 			bool excluded = false;
 			using (var original = ZipFile.OpenRead(package)) {
@@ -82,7 +202,7 @@ namespace VDF.GUI.Data {
 				}
 			}
 			if (ResultPackageRevision.Read(package) != revision) throw new IOException("Result generation changed during cleanup.");
-			if (!excluded && unused.Count == 0) return default;
+			if (!excluded && (unused.Count == 0 || Defer(unused.Count, unused.Values.Sum()))) return default;
 			checkCapacity?.Invoke(checked(2 * uncompressed));
 			using var materialized = IncrementalStageFiles.Create(package, token);
 			ResultDeltaReplay.Materialize(package, snapshot, materialized.PackagePath, token);
@@ -92,7 +212,8 @@ namespace VDF.GUI.Data {
 		}
 
 		static (long Removed, int Previews) CompactSnapshot(string sourcePackage, string package, DirectoryExtension policy,
-			ScanEngine.LiveExclusions filter, ResultPackageRevision revision, CancellationToken token) {
+			ScanEngine.LiveExclusions filter, ResultPackageRevision revision, CancellationToken token,
+			Func<int, long, bool>? defer = null, Action<long>? checkCapacity = null) {
 			using var files = IncrementalStageFiles.Create(package, token);
 			long dropped = 0;
 			int discarded = 0;
@@ -137,6 +258,10 @@ namespace VDF.GUI.Data {
 				}
 				discarded = index.Count - used.Count;
 				if (dropped == 0 && discarded == 0) return default;
+				if (dropped == 0 && defer != null && defer(discarded,
+					index.Where(pair => !used.Contains(pair.Key)).Sum(pair => (long)pair.Value.len))) return default;
+				checkCapacity?.Invoke(0);
+				token.ThrowIfCancellationRequested();
 				if (zip.Entries.Count(e => e.FullName == "scan.json") != 1 ||
 					zip.Entries.Count(e => e.FullName == "thumbs.idx") > 1 ||
 					zip.Entries.Count(e => e.FullName == "thumbs.pack") > 1)

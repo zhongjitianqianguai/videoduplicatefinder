@@ -94,6 +94,41 @@ public sealed class OfflineDeltaCleanupTests : IDisposable {
 	}
 
 	[Fact]
+	public void ExitBatchesSmallOrphansButStillRemovesExcludedRowsFromLargePackage() {
+		// A large stored attachment represents the cost of rewriting an otherwise
+		// unchanged archive. Keep the test's working set independent of its size.
+		string small = package + ".small";
+		File.Move(package, small);
+		using (var original = ZipFile.OpenRead(small))
+		using (var target = ZipFile.Open(package, ZipArchiveMode.Create)) {
+			foreach (var entry in original.Entries) {
+				using var source = entry.Open();
+				using var output = target.CreateEntry(entry.FullName, CompressionLevel.NoCompression).Open();
+				source.CopyTo(output);
+			}
+			using var padding = target.CreateEntry("padding", CompressionLevel.NoCompression).Open();
+			var block = new byte[65536];
+			for (int i = 0; i < 1024; i++) padding.Write(block);
+		}
+		long generation = Append(true, (changed, [Row(changed, "remaining.mp4")]));
+		var before = ResultPackageRevision.Read(package);
+		Assert.Equal(0, ExclusionMaintenance.Run(settings));
+		Assert.Equal(before, ResultPackageRevision.Read(package));
+		using (var snapshot = ResultDeltaLog.Open(package)) {
+			Assert.Equal(generation, snapshot.Generation);
+			snapshot.Verify(default);
+		}
+		Assert.Contains("Deferred orphan previews=1, bytes=5", File.ReadAllText(Path.Combine(directory, ".vdf-exclusions.log")));
+		Append(false, (null, [Row(Guid.NewGuid(), "ignore/remove.mp4")]));
+		Assert.Equal(0, ExclusionMaintenance.Run(settings));
+		Assert.Equal(0, ResultPackageRevision.Read(package).Generation);
+		using var archive = ZipFile.OpenRead(package);
+		using var doc = JsonDocument.Parse(archive.GetEntry("scan.json")!.Open());
+		Assert.Equal(2, doc.RootElement.GetProperty("items").GetArrayLength());
+		Assert.Equal(3, archive.GetEntry("thumbs.pack")!.Length);
+	}
+
+	[Fact]
 	public void Cleanup_OrphanFromDeltaOnlyTriggersCompactionAndDoesNotRepeat() {
 		Append(true, (changed, [Row(changed, "remaining.mp4")]));
 		Assert.Equal((0L, 1), DiskResultIndex.CompactBackup(package, Policy, default));

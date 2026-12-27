@@ -158,9 +158,11 @@ namespace VDF.GUI.Data {
 					DatabaseUtils.CompactExcluded(folder, new ScanEngine.LiveExclusions(rules), token);
 				token.ThrowIfCancellationRequested();
 				Report($"Cache entries cleared: {removed}. Checking automatic backup.");
+				string deferred = "";
 				var (rows, previews) = last.ElementAtOrDefault(1) == packageBefore ? (0L, 0) :
 					DiskResultIndex.CompactBackup(package, policy, token, deltaBytes =>
-						CheckCapacity(deltaBytes > 0 ? deltaBytes : Bytes(package) + 3 * Bytes(package + ".browse.sqlite")));
+						CheckCapacity(deltaBytes > 0 ? deltaBytes : Bytes(package) + 3 * Bytes(package + ".browse.sqlite")),
+						(count, bytes) => deferred = $" Deferred orphan previews={count}, bytes={bytes}; archive and index retained.");
 				token.ThrowIfCancellationRequested();
 				string packageAfter = State(package);
 				// A concurrently appended generation has not been checked, even if
@@ -168,7 +170,7 @@ namespace VDF.GUI.Data {
 				if (rows == 0 && previews == 0 ? packageBefore != packageAfter : packageAfter.Contains(":delta:", StringComparison.Ordinal))
 					throw new IOException("The automatic backup changed during cleanup.");
 				File.WriteAllLines(stamp, [State(database), packageAfter]);
-				Report($"Completed: database={removed}, results={rows}, thumbnails={previews}, reclaimedBytes={before - Total()}.");
+				Report($"Completed: database={removed}, results={rows}, thumbnails={previews}, reclaimedBytes={before - Total()}." + deferred);
 				return 0;
 			}
 			catch (OperationCanceledException) { Report("Deferred until the next exit."); return 2; }

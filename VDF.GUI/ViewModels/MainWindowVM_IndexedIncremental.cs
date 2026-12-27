@@ -64,6 +64,7 @@ namespace VDF.GUI.ViewModels {
 				bool previews = SettingsFile.Instance.GeneratePreviewThumbnails;
 				int width = SettingsFile.Instance.ThumbnailMaxWidth;
 				var analyzed = new HashSet<PathPair>();
+				var analysisCache = new AiUpscaleAnalysisCache { BatchShortVideos = true };
 				void EnsureSnapshot() {
 					token.ThrowIfCancellationRequested();
 					if (exclusions != Scanner.LiveBlacklist) throw new ExclusionsChangedException();
@@ -107,11 +108,10 @@ namespace VDF.GUI.ViewModels {
 						foreach (string path in index.ReadDistinctDeltaPaths(token))
 							if (filter.MatchesFile(path)) changed.Add(path);
 					}
-					var plan = index.PlanIncrementalMerge(refinedCandidates, changed, token);
-					// Both sources require the same Prepare pass. Resolve their union
-					// once so Windows only scans the distinct path spellings once.
 					var pairs = blacklist.Except(session.AppliedPairs).Union(reviewIndex.ReviewedPairs);
-					var replace = index.FindIncrementalReviewGroups([], pairs, token);
+					var plan = index.PlanIncrementalMerge(refinedCandidates, changed, token, pairs);
+					var planned = elapsed.Elapsed;
+					var replace = new HashSet<Guid>(plan.ReviewGroups);
 					replace.UnionWith(plan.ChangedGroups);
 					using (var lookup = index.Connection.CreateCommand()) {
 						lookup.CommandText = "SELECT group_id FROM rows WHERE id=$id";
@@ -123,11 +123,16 @@ namespace VDF.GUI.ViewModels {
 						}
 					}
 					var publicationIndex = canonical ?? index;
+					var located = elapsed.Elapsed;
 					var persist = new HashSet<Guid>(session.StructuralGroups);
 					publicationIndex.IncludeProjectedGroups(session.PackagePath, persist, token);
 					if (canonical != null) index.IncludePrunedGroups(persist, token);
 					persist.ExceptWith(replace);
 					replace.ExceptWith(plan.NewGroupIds);
+					var prepared = elapsed.Elapsed;
+					Logger.Instance.TryInfo($"Incremental lookup: plan+reviews={planned}, edits={located - planned}, projection={prepared - located}.");
+					var previewTime = new Stopwatch();
+					var analysisTime = new Stopwatch();
 					int added = 0;
 					var reused = new Dictionary<string, (string Key, int Width, List<TimeSpan> Times, string? Suffix)>(PathComparer.ForCurrentPlatform);
 					List<DuplicateItemVM> Prepare(Guid groupId) {
@@ -156,10 +161,15 @@ namespace VDF.GUI.ViewModels {
 								}
 							}
 							Dispatcher.UIThread.InvokeAsync(async () => {
-								if (previews)
+								if (previews) {
+									previewTime.Start();
 									await PrepareIncrementalThumbnailsAsync(baseline, fresh, affectedPaths, token);
+									previewTime.Stop();
+								}
+								analysisTime.Start();
 								foreach (var group in IndexAffectedVideoGroups(rows, fresh, affectedPaths))
-									await DetectAiUpscaleInGroupSilently(group, token, analyzed);
+									await DetectAiUpscaleInGroupSilently(group, token, analyzed, analysisCache);
+								analysisTime.Stop();
 							}).GetAwaiter().GetResult();
 							foreach (var row in fresh)
 								if (!IsThumbnailMissing(row))
@@ -221,8 +231,10 @@ namespace VDF.GUI.ViewModels {
 					}, token);
 					if (PolicyKey() != policyKey) throw new IOException("合并期间黑名单文件发生变化。");
 					Report("提交变更并更新索引", true);
+					var stagedAt = elapsed.Elapsed;
 					publicationIndex.CommitGroupPatch(session.PackagePath, revision, staged, policyKey,
 						publish => Dispatcher.UIThread.Invoke(() => { EnsureSnapshot(); publish(); }), token);
+					Logger.Instance.TryInfo($"Incremental timing: previews={previewTime.Elapsed}, upscale={analysisTime.Elapsed}, other staging={stagedAt - prepared - previewTime.Elapsed - analysisTime.Elapsed}, commit={elapsed.Elapsed - stagedAt}.");
 					Logger.Instance.TryInfo($"Incremental groups committed: groups={done:N0}, patch={new FileInfo(staged).Length:N0} bytes, elapsed={elapsed.Elapsed}.");
 					return (added, true);
 				}, token);

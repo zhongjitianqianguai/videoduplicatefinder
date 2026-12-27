@@ -17,6 +17,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text.Json;
 using VDF.Core.Utils;
 
@@ -145,26 +146,7 @@ namespace VDF.Core.FFTools {
 				Streams = new MediaInfo.StreamInfo[streams.Count]
 			};
 
-			if (format.TryGetValue("duration", out var durationObj) && durationObj is string durationStr) {
-				/*
-				 * Trim miliseconds here as we would have done it later anyway.
-				 * Reasons are:
-				 * - More user friendly
-				 * - Allows an improved check against equality
-				 * Cons are:
-				 * - Not 100% accurate if you consider a difference of e.g. 2 miliseconds makes a duplicate no longer a duplicate
-				 * - Breaking change at the moment of implementation as it doesn't apply to already scanned files
-				 */
-
-				// FFprobe typically returns duration as seconds with decimals (e.g. "3.456000").
-				// TimeSpan.TryParse may interpret that as days or fail depending on culture/settings.
-				if (double.TryParse(durationStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds >= 0) {
-					info.Duration = TimeSpan.FromSeconds(seconds).TrimMiliseconds();
-				}
-				else if (TimeSpan.TryParse(durationStr, CultureInfo.InvariantCulture, out var ts)) {
-					info.Duration = ts.TrimMiliseconds();
-				}
-			}
+			info.Duration = MediaInfo.ScanDuration(ReadDuration(format));
 
 			var foundBitRate = false;
 			for (int i = 0; i < streams.Count; i++) {
@@ -210,11 +192,32 @@ namespace VDF.Core.FFTools {
 				string? sideDataTypes = streams[i].TryGetValue("side_data_type", out var sdtObj) && sdtObj is string sdtStr && sdtStr.Length > 0 ? sdtStr : null;
 				info.Streams[i].HdrFormat = ComputeHdrFormat(colorTransfer, sideDataTypes);
 			}
+			// The last part of a short container may contain only audio.
+			if (info.Duration.TotalSeconds < 1) {
+				var video = info.Streams.Where(s => s.CodecType == "video").MaxBy(s => (long)s.Width * s.Height);
+				if (video != null) {
+					var fields = streams[Array.IndexOf(info.Streams, video)];
+					info.ZeroBasedVideoTimeline = fields.GetValueOrDefault("start_pts") is 0 &&
+						format.GetValueOrDefault("start_time") is "0:00:00.000000" or "0.000000";
+					var duration = ReadDuration(fields);
+					if (duration > TimeSpan.Zero && (info.Duration == TimeSpan.Zero || duration < info.Duration))
+						info.Duration = MediaInfo.ScanDuration(duration);
+				}
+			}
 			//Workaround if video stream bitrate is not set but in format
 			if (!foundBitRate && info.Streams.Length > 0 && format.ContainsKey("bit_rate") && long.TryParse((string)format["bit_rate"], out var formatBitrate))
 				info.Streams[0].BitRate = formatBitrate;
 
 			return info;
+		}
+
+		static TimeSpan ReadDuration(Dictionary<string, object> fields) {
+			if (!fields.TryGetValue("duration", out var value) || value is not string text) return TimeSpan.Zero;
+			if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) &&
+				seconds >= 0 && seconds < TimeSpan.MaxValue.TotalSeconds)
+				return TimeSpan.FromSeconds(seconds);
+			return TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out var duration) && duration > TimeSpan.Zero
+				? duration : TimeSpan.Zero;
 		}
 		static string ComputeHdrFormat(string? colorTransfer, string? sideDataTypes) {
 			if (string.IsNullOrEmpty(colorTransfer)) return string.Empty;

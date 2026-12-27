@@ -16,12 +16,31 @@
 
 using System;
 using MemoryPack;
+using VDF.Core.Utils;
 
 namespace VDF.Core {
 
 #pragma warning disable CS8618 // Non-nullable field is uninitialized.
 	[MemoryPackable(GenerateType.VersionTolerant)]
 	public sealed partial class MediaInfo {
+		// Only a fresh probe can vouch for the time origin of the current file.
+		// Older caches and fallback metadata continue to use independent seeks.
+		[MemoryPackIgnore]
+		internal bool ZeroBasedVideoTimeline;
+
+		// Preserve the existing whole-second cache keys for longer videos. Rounding
+		// subsecond clips to zero collapses every requested sample onto the first frame.
+		internal static TimeSpan ScanDuration(TimeSpan duration) =>
+			duration.TotalSeconds < 1 ? duration : duration.TrimMiliseconds();
+
+		internal static double SampleSeconds(double seconds, double fraction, float fps) {
+			if (seconds is <= 0 or >= 1 || !(fps > 0) || !float.IsFinite(fps)) return seconds * fraction;
+			// A seek returns the first frame at or after the target. Seek between
+			// frame boundaries, including for the last frame of a very short clip.
+			double frame = Math.Min(Math.Floor(seconds * fps * fraction), Math.Round(seconds * fps) - 1);
+			return Math.Max(0, frame - 0.5) / fps;
+		}
+
 		[MemoryPackOrder(0)]
 		public StreamInfo[] Streams { get; set; }
 
